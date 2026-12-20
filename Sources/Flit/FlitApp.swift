@@ -72,6 +72,16 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
         resizeWindow(window, toContentHeight: tab.preferredContentHeight, animated: animated)
     }
 
+    func bringToFrontIfOpen() -> Bool {
+        guard let window, window.isVisible else { return false }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
+
     func show(
         settings: FlitSettingsStore = .shared,
         tab: FlitSettingsTab? = nil,
@@ -82,7 +92,12 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
         }
         navigationState.focusedPluginID = focusedPluginID
 
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+
         if let existing = window {
+            existing.hidesOnDeactivate = false
             updateAppearance(settings.appearancePreference)
             existing.title = navigationState.selectedTab.title
             existing.toolbar?.selectedItemIdentifier = navigationState.selectedTab.toolbarIdentifier
@@ -158,6 +173,7 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
         )
         newWindow.title = navigationState.selectedTab.title
         newWindow.toolbarStyle = .preference
+        newWindow.hidesOnDeactivate = false
         newWindow.contentViewController = hostingController
         newWindow.setContentSize(NSSize(width: fixedContentWidth, height: initialHeight))
         newWindow.isReleasedWhenClosed = false
@@ -227,6 +243,17 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
     @objc private func handleToolbarItemSelected(_ sender: NSToolbarItem) {
         guard let tab = FlitSettingsTab.from(toolbarIdentifier: sender.itemIdentifier) else { return }
         selectTab(tab, animated: true)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else {
+            return
+        }
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 }
 
@@ -358,6 +385,14 @@ final class FlitAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         controller.stop()
         HotkeyManager.shared.unregister()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if SettingsWindowController.shared.bringToFrontIfOpen() {
+            return false
+        }
+        controller.showPanel()
+        return false
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
