@@ -1,11 +1,11 @@
 import FlitCore
 import SwiftUI
 
-/// Rich Liquid Glass emoji picker grid popover sitting 8pt below Flit's dual-pill capsule.
+/// Rich Liquid Glass emoji picker grid popover aligned flush below Flit's dual-pill capsule.
 public struct EmojiGridView: View {
-    public static let columns = 6
-    public static let popoverWidth: CGFloat = 440
-    public static let popoverHeight: CGFloat = 336
+    public static let columns = 8
+    public static let popoverWidth: CGFloat = 500
+    public static let popoverHeight: CGFloat = 372
 
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var viewModel: LauncherViewModel
@@ -45,8 +45,22 @@ public struct EmojiGridView: View {
         return payload
     }
 
+    private var isQueryActive: Bool {
+        !viewModel.targetQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var sectionHeaderTitle: String {
+        if isQueryActive {
+            return "Search Results"
+        }
+        if viewModel.emojiCategoryFilter == .all {
+            return "All Emojis"
+        }
+        return viewModel.emojiCategoryFilter.displayName
+    }
+
     private var gridColumns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 4), count: Self.columns)
+        Array(repeating: GridItem(.flexible(), spacing: 8), count: Self.columns)
     }
 
     public var body: some View {
@@ -92,88 +106,72 @@ public struct EmojiGridView: View {
     }
 
     private func categoryBar(palette: FlitPalette) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(EmojiCategory.allCases) { category in
-                        let isSelected = viewModel.emojiCategoryFilter == category
-                        EmojiCategoryPill(
-                            category: category,
-                            isSelected: isSelected,
-                            palette: palette
-                        ) {
-                            viewModel.setEmojiCategory(category)
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                proxy.scrollTo(category.id, anchor: .center)
-                            }
-                        }
-                        .id(category.id)
-                    }
+        HStack(spacing: 2) {
+            ForEach(EmojiCategory.allCases) { category in
+                let isSelected = viewModel.emojiCategoryFilter == category
+                EmojiCategoryIconButton(
+                    category: category,
+                    isSelected: isSelected,
+                    palette: palette
+                ) {
+                    viewModel.setEmojiCategory(category)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-            }
-            .scrollIndicators(.hidden)
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: .black, location: 0.045),
-                        .init(color: .black, location: 0.93),
-                        .init(color: .clear, location: 1.0)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-            }
-            .onChange(of: viewModel.emojiCategoryFilter) { _, newValue in
-                withAnimation(.easeOut(duration: 0.14)) {
-                    proxy.scrollTo(newValue.id, anchor: .center)
-                }
+                .frame(maxWidth: .infinity)
             }
         }
-        .frame(height: 42)
+        .padding(.horizontal, 12)
+        .frame(height: 44)
     }
 
     @ViewBuilder
     private func gridContent(palette: FlitPalette) -> some View {
         if items.isEmpty {
-            emptyState(palette: palette)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                sectionHeader(palette: palette)
+                emptyState(palette: palette)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
-                    LazyVGrid(columns: gridColumns, spacing: 6) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            let character = emojiCharacter(for: item)
-                            let isSelected = index == clampedSelectedIndex
-                            let isHovered = hoveredID == item.id
+                    VStack(spacing: 0) {
+                        sectionHeader(palette: palette)
 
-                            EmojiGridCell(
-                                character: character,
-                                accessibilityName: item.title,
-                                isSelected: isSelected,
-                                isHovered: isHovered,
-                                palette: palette
-                            )
-                            .id(item.id)
-                            .onHover { hovering in
-                                if hovering {
-                                    hoveredID = item.id
-                                } else if hoveredID == item.id {
-                                    hoveredID = nil
+                        LazyVGrid(columns: gridColumns, spacing: 8) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                let character = emojiCharacter(for: item)
+                                let isSelected = index == clampedSelectedIndex
+                                let isHovered = hoveredID == item.id
+
+                                EmojiGridCell(
+                                    character: character,
+                                    accessibilityName: item.title,
+                                    isSelected: isSelected,
+                                    isHovered: isHovered,
+                                    palette: palette
+                                )
+                                .id(item.id)
+                                .onHover { hovering in
+                                    if hovering {
+                                        hoveredID = item.id
+                                    } else if hoveredID == item.id {
+                                        hoveredID = nil
+                                    }
                                 }
-                            }
-                            .onTapGesture {
-                                if let onSelectEmoji {
-                                    onSelectEmoji(item)
-                                } else {
-                                    viewModel.selectTarget(item, executeImmediately: true)
+                                .onTapGesture {
+                                    if let onSelectEmoji {
+                                        onSelectEmoji(item)
+                                    } else {
+                                        viewModel.selectTarget(item, executeImmediately: true)
+                                    }
                                 }
                             }
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
                     }
-                    .padding(10)
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: viewModel.selectedIndex) { _, _ in
@@ -195,6 +193,24 @@ public struct EmojiGridView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func sectionHeader(palette: FlitPalette) -> some View {
+        HStack {
+            Text(sectionHeaderTitle)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.inkMuted)
+                .lineLimit(1)
+
+            Spacer()
+
+            Text("\(items.count)")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(palette.inkMuted.opacity(0.85))
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 22)
+        .padding(.top, 4)
     }
 
     private func emptyState(palette: FlitPalette) -> some View {
@@ -223,19 +239,19 @@ public struct EmojiGridView: View {
     }
 
     private func footerBar(palette: FlitPalette) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if let item = activeItem {
                 let character = activeEmoji?.character ?? emojiCharacter(for: item)
                 let title = activeEmoji?.name ?? item.title
 
                 Text(character)
-                    .font(.system(size: 20))
-                    .minimumScaleFactor(0.85)
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 22))
+                    .fixedSize()
+                    .frame(width: 32, height: 32)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.inkPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -243,12 +259,12 @@ public struct EmojiGridView: View {
                     if let shortcode = activeEmoji?.shortcode, !shortcode.isEmpty {
                         let formatted = shortcode.hasPrefix(":") ? shortcode : ":\(shortcode):"
                         Text(formatted)
-                            .font(.system(size: 10, weight: .regular, design: .monospaced))
+                            .font(.system(size: 11, weight: .regular, design: .monospaced))
                             .foregroundStyle(palette.inkMuted)
                             .lineLimit(1)
                     } else if let category = activeEmoji?.category {
                         Text(category.displayName)
-                            .font(.system(size: 10, weight: .regular))
+                            .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(palette.inkMuted)
                             .lineLimit(1)
                     }
@@ -259,9 +275,9 @@ public struct EmojiGridView: View {
                     .foregroundStyle(palette.inkMuted)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
 
-            PrototypeModeToggle(kind: .emoji, mode: .rich) {
+            EmojiListModeButton(palette: palette) {
                 if let onToggleMode {
                     onToggleMode()
                 } else {
@@ -269,8 +285,8 @@ public struct EmojiGridView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 44)
+        .padding(.horizontal, 14)
+        .frame(height: 48)
     }
 
     private func emojiCharacter(for item: TargetItem) -> String {
@@ -286,7 +302,7 @@ public struct EmojiGridView: View {
     }
 }
 
-private struct EmojiCategoryPill: View {
+private struct EmojiCategoryIconButton: View {
     let category: EmojiCategory
     let isSelected: Bool
     let palette: FlitPalette
@@ -294,44 +310,97 @@ private struct EmojiCategoryPill: View {
 
     @State private var isHovered = false
 
+    private static let radius: CGFloat = 9
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: category.sfSymbol)
-                    .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular))
-                Text(category.displayName)
-                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(
-                isSelected ? palette.inkPrimary : (isHovered ? palette.inkSecondary : palette.inkMuted)
-            )
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background {
-                if isSelected {
-                    ZStack {
-                        Capsule(style: .continuous)
-                            .fill(palette.rowActiveBg)
-                        BayerDitherView(style: .segment, opacity: 0.9)
+            Image(systemName: category.sfSymbol)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(
+                    isSelected ? palette.inkPrimary : (isHovered ? palette.inkSecondary : palette.inkMuted)
+                )
+                .frame(width: 34, height: 30)
+                .background {
+                    if isSelected {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                                .fill(palette.rowActiveBg)
+                            BayerDitherView(style: .segment, opacity: 0.85)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
+                    } else if isHovered {
+                        RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                            .fill(palette.badgeBg.opacity(0.65))
                     }
-                    .clipShape(Capsule(style: .continuous))
-                } else if isHovered {
-                    Capsule(style: .continuous)
-                        .fill(palette.badgeBg.opacity(0.6))
                 }
-            }
-            .overlay {
-                if isSelected {
-                    Capsule(style: .continuous)
-                        .strokeBorder(palette.rowActiveBorder, lineWidth: 1)
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                            .strokeBorder(palette.rowActiveBorder, lineWidth: 1)
+                    }
                 }
-            }
+                .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
             isHovered = hovering
         }
+        .help(category.displayName)
+        .accessibilityLabel(category.displayName)
+    }
+}
+
+private struct EmojiListModeButton: View {
+    let palette: FlitPalette
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text("List")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text("⌘G")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(isHovered ? palette.inkSecondary : palette.inkMuted)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(palette.badgeBg)
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(palette.badgeBorder, lineWidth: 1)
+                    }
+            }
+            .foregroundStyle(isHovered ? palette.inkPrimary : palette.inkSecondary)
+            .padding(.leading, 9)
+            .padding(.trailing, 5)
+            .padding(.vertical, 4)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(palette.dropdownBg.opacity(isHovered ? 0.95 : 0.7))
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isHovered ? palette.pillFocusBorder.opacity(0.65) : palette.dropdownBorder,
+                        lineWidth: 1
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .help("Switch to compact List view (⌘G)")
+        .accessibilityLabel("Switch to compact List view. Press Command G.")
     }
 }
 
@@ -342,45 +411,47 @@ private struct EmojiGridCell: View {
     let isHovered: Bool
     let palette: FlitPalette
 
-    private static let radius: CGFloat = 10
+    private static let radius: CGFloat = 12
 
     var body: some View {
-        Text(character)
-            .font(.system(size: 26))
-            .minimumScaleFactor(0.85)
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .background {
-                if isSelected {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                            .fill(palette.rowActiveBg)
-                        BayerDitherView(style: .gridCell, opacity: 1.0)
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
-                } else if isHovered {
+        ZStack {
+            Text(character)
+                .font(.system(size: 28))
+                .fixedSize()
+        }
+        .frame(maxWidth: .infinity)
+        .aspectRatio(1, contentMode: .fit)
+        .background {
+            if isSelected {
+                ZStack {
                     RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                        .fill(palette.badgeBg.opacity(0.75))
+                        .fill(palette.rowActiveBg)
+                    BayerDitherView(style: .gridCell, opacity: 1.0)
                 }
+                .clipShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                    .fill(palette.badgeBg.opacity(0.75))
             }
-            .overlay {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                        .strokeBorder(palette.rowActiveBorder, lineWidth: 1)
-                } else if isHovered {
-                    RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                        .strokeBorder(palette.badgeBorder.opacity(0.65), lineWidth: 1)
-                }
+        }
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                    .strokeBorder(palette.rowActiveBorder, lineWidth: 1)
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                    .strokeBorder(palette.badgeBorder.opacity(0.65), lineWidth: 1)
             }
-            .overlay {
-                if isSelected {
-                    SpecularTopHighlight(cornerRadius: Self.radius, color: palette.capsuleSpecular.opacity(0.7))
-                }
+        }
+        .overlay {
+            if isSelected {
+                SpecularTopHighlight(cornerRadius: Self.radius, color: palette.capsuleSpecular.opacity(0.75))
             }
-            .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
-            .scaleEffect(isSelected ? 1.02 : (isHovered ? 1.01 : 1.0))
-            .animation(.easeOut(duration: 0.1), value: isSelected)
-            .animation(.easeOut(duration: 0.08), value: isHovered)
-            .accessibilityLabel(accessibilityName)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
+        .scaleEffect(isSelected ? 1.03 : (isHovered ? 1.015 : 1.0))
+        .animation(.easeOut(duration: 0.1), value: isSelected)
+        .animation(.easeOut(duration: 0.08), value: isHovered)
+        .accessibilityLabel(accessibilityName)
     }
 }

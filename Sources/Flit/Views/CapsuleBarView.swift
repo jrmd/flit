@@ -42,9 +42,9 @@ public struct FlitIconView: View {
 
         case .emoji(let char):
             Text(char)
-                .font(.system(size: size * 0.92))
-                .minimumScaleFactor(0.8)
-                .frame(width: size + 6, height: size + 6)
+                .font(.system(size: size + 1))
+                .fixedSize()
+                .frame(width: size + 8, height: size + 8)
 
         case .badgeText(let label, let tintHex):
             Text(label)
