@@ -59,6 +59,17 @@ public struct LauncherRootView: View {
         return FlitPalette.forScheme(effective)
     }
 
+    private var visibleFeedbackBanner: ExecutionFeedback? {
+        guard viewModel.activeWeatherReport == nil,
+              let feedback = viewModel.lastFeedback,
+              !feedback.shouldDismiss,
+              feedback.weatherReport == nil
+        else {
+            return nil
+        }
+        return feedback
+    }
+
     public var body: some View {
         VStack(spacing: FlitMetrics.capsuleToDropdownGap) {
             CapsuleBarView(viewModel: viewModel, focusRequestID: viewModel.focusRequestID)
@@ -87,9 +98,7 @@ public struct LauncherRootView: View {
                     )
             }
 
-            if viewModel.activeWeatherReport == nil,
-               let feedback = viewModel.lastFeedback,
-               !feedback.shouldDismiss {
+            if let feedback = visibleFeedbackBanner {
                 feedbackBanner(feedback)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
@@ -307,9 +316,7 @@ public struct LauncherRootView: View {
             }
         }
 
-        if viewModel.activeWeatherReport == nil,
-           let feedback = viewModel.lastFeedback,
-           !feedback.shouldDismiss {
+        if visibleFeedbackBanner != nil {
             height += 38
         }
 

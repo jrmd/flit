@@ -294,6 +294,89 @@ struct WorldClockAndWeatherTests {
         #expect(copied[0].contains("London"))
     }
 
+    @Test("Weather report never populates lastFeedback and backing out or editing clears stale feedback")
+    @MainActor
+    func weatherFeedbackNeverSticksOnBackOut() async {
+        let client = MockWeatherClient()
+        let location = MockLocationProvider(.success(ResolvedCoordinates(
+            latitude: 51.5074,
+            longitude: -0.1278,
+            locationName: "London",
+            country: "United Kingdom",
+            timeZoneIdentifier: "Europe/London"
+        )))
+        let weather = WeatherProvider(weatherClient: client, locationProvider: location)
+        let registry = ActionRegistry(providers: [weather])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-weather-feedback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let frecency = FrecencyStore(fileURL: tempDir.appendingPathComponent("frecency.json"), autoSave: false)
+
+        let vm = LauncherViewModel(registry: registry, frecency: frecency)
+        let action = weather.actions()[0]
+        vm.lockAction(action)
+        let currentLocTarget = vm.targetMatches.first!
+
+        // 1. Backing out via handleEscape()
+        _ = await vm.executeAction(action, target: currentLocTarget)
+        #expect(vm.activeWeatherReport != nil)
+        #expect(vm.lastFeedback == nil)
+        vm.handleEscape()
+        #expect(vm.activeWeatherReport == nil)
+        #expect(vm.lastFeedback == nil)
+        #expect(vm.state == .targetFilter)
+
+        // 2. Backing out via handleBackspaceOnEmptyTarget()
+        _ = await vm.executeAction(action, target: currentLocTarget)
+        #expect(vm.activeWeatherReport != nil)
+        #expect(vm.lastFeedback == nil)
+        vm.handleBackspaceOnEmptyTarget()
+        #expect(vm.activeWeatherReport == nil)
+        #expect(vm.lastFeedback == nil)
+        #expect(vm.state == .targetFilter)
+
+        // 3. Backing out via moveSelectionDown()
+        _ = await vm.executeAction(action, target: currentLocTarget)
+        #expect(vm.activeWeatherReport != nil)
+        #expect(vm.lastFeedback == nil)
+        vm.moveSelectionDown()
+        #expect(vm.activeWeatherReport == nil)
+        #expect(vm.lastFeedback == nil)
+        #expect(vm.state == .targetFilter)
+
+        // 4. Backing out via unlockTargetToAction()
+        _ = await vm.executeAction(action, target: currentLocTarget)
+        #expect(vm.activeWeatherReport != nil)
+        #expect(vm.lastFeedback == nil)
+        vm.unlockTargetToAction()
+        #expect(vm.activeWeatherReport == nil)
+        #expect(vm.lastFeedback == nil)
+        #expect(vm.state == .idleAction)
+
+        // 5. Error feedback clears on handleEscape() and on typing in targetQuery
+        let denied = WeatherProvider(
+            weatherClient: client,
+            locationProvider: MockLocationProvider(.failure(FlitActionError.permissionRequired("Location Services")))
+        )
+        let deniedRegistry = ActionRegistry(providers: [denied])
+        let deniedVM = LauncherViewModel(registry: deniedRegistry, frecency: frecency)
+        let deniedAction = denied.actions()[0]
+        deniedVM.lockAction(deniedAction)
+        let deniedTarget = deniedVM.targetMatches.first!
+
+        _ = await deniedVM.executeAction(deniedAction, target: deniedTarget)
+        #expect(deniedVM.lastFeedback?.kind == .error)
+        deniedVM.handleEscape()
+        #expect(deniedVM.lastFeedback == nil)
+
+        deniedVM.lockAction(deniedAction)
+        _ = await deniedVM.executeAction(deniedAction, target: deniedTarget)
+        #expect(deniedVM.lastFeedback?.kind == .error)
+        deniedVM.targetQuery = "Tokyo"
+        #expect(deniedVM.lastFeedback == nil)
+    }
+
     @Test("Bundled Flit.app Info.plist contains Location usage descriptions")
     func infoPlistLocationKeys() throws {
         let plistURL = URL(fileURLWithPath: "/Users/jerome/Work/flit/build/Flit.app/Contents/Info.plist")

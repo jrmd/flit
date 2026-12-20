@@ -230,6 +230,7 @@ public final class LauncherViewModel {
         selectedIndex = 0
         actionMatches = []
         targetMatches = []
+        lastFeedback = nil
         activeWeatherReport = nil
         emojiCategoryFilter = .all
         state = .idleAction
@@ -264,6 +265,7 @@ public final class LauncherViewModel {
             selectedIndex = min(selectedIndex + 1, count - 1)
         case .readyToRun:
             if selectedAction?.requiresTarget == true {
+                lastFeedback = nil
                 activeWeatherReport = nil
                 state = .targetFilter
                 focusRequestID &+= 1
@@ -280,6 +282,7 @@ public final class LauncherViewModel {
             selectedIndex = max(0, selectedIndex - 1)
         case .readyToRun:
             if selectedAction?.requiresTarget == true {
+                lastFeedback = nil
                 activeWeatherReport = nil
                 state = .targetFilter
                 focusRequestID &+= 1
@@ -335,6 +338,7 @@ public final class LauncherViewModel {
             unlockTargetToAction()
         case .readyToRun:
             if let action = selectedAction, action.requiresTarget {
+                lastFeedback = nil
                 activeWeatherReport = nil
                 selectedTarget = nil
                 state = .targetFilter
@@ -450,6 +454,7 @@ public final class LauncherViewModel {
     /// 3. Dismisses panel (`.idleAction` -> `onDismiss?()`)
     public func handleEscape() {
         if activeWeatherReport != nil {
+            lastFeedback = nil
             activeWeatherReport = nil
             selectedTarget = nil
             state = .targetFilter
@@ -461,6 +466,7 @@ public final class LauncherViewModel {
         switch state {
         case .actionMatches:
             cancelActionDebounce()
+            lastFeedback = nil
             selectedIndex = 0
             state = .idleAction
         case .targetFilter, .readyToRun:
@@ -479,6 +485,7 @@ public final class LauncherViewModel {
 
     public func lockAction(_ action: FlitAction) {
         cancelActionDebounce()
+        lastFeedback = nil
         selectedAction = action
         selectedTarget = nil
         selectedIndex = 0
@@ -504,6 +511,7 @@ public final class LauncherViewModel {
 
     public func lockTarget(_ target: TargetItem) {
         cancelTargetLoad()
+        lastFeedback = nil
         selectedTarget = target
         isUpdatingProgrammatically = true
         targetQuery = target.title
@@ -531,6 +539,7 @@ public final class LauncherViewModel {
         selectedTarget = nil
         targetMatches = []
         selectedIndex = 0
+        lastFeedback = nil
         activeWeatherReport = nil
         emojiCategoryFilter = .all
         presentationMode = defaultPresentationMode
@@ -586,6 +595,7 @@ public final class LauncherViewModel {
         guard !isExecuting else { return nil }
         isExecuting = true
         defer { isExecuting = false }
+        lastFeedback = nil
 
         do {
             let feedback = try await executor.execute(
@@ -594,13 +604,14 @@ public final class LauncherViewModel {
                 previousFrontmostApp: previousFrontmostApp,
                 onRequestHideForPaste: onRequestHideForPaste
             )
-            lastFeedback = feedback
             if let report = feedback.weatherReport {
+                lastFeedback = nil
                 activeWeatherReport = report
                 selectedTarget = target
                 state = .readyToRun
                 return feedback
             }
+            lastFeedback = feedback
             await refreshFrecencyCache()
             if action.kind == .caffeinate {
                 await refreshCaffeinateStatus()
@@ -620,6 +631,7 @@ public final class LauncherViewModel {
 
     private func handleActionQueryChanged() {
         cancelActionDebounce()
+        lastFeedback = nil
         actionQueryGeneration &+= 1
         let generation = actionQueryGeneration
 
@@ -655,6 +667,7 @@ public final class LauncherViewModel {
 
     private func handleTargetQueryChanged() {
         guard let action = selectedAction, action.requiresTarget else { return }
+        lastFeedback = nil
         activeWeatherReport = nil
         if state == .readyToRun {
             selectedTarget = nil
