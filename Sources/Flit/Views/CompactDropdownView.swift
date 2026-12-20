@@ -54,7 +54,7 @@ public struct CompactDropdownView: View {
                         }
                         .padding(.vertical, 1)
                     }
-                    .scrollIndicators(rows.count > FlitMetrics.maxCompactRows ? .automatic : .hidden)
+                    .scrollIndicators(.hidden)
                     .frame(height: viewportHeight)
                     .onChange(of: selectedIndex) { _, newIndex in
                         guard rows.indices.contains(newIndex) else { return }

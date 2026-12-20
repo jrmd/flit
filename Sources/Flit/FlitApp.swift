@@ -553,35 +553,27 @@ final class FlitLauncherController {
             scheduleFocusRestore()
             return true
         case kVK_DownArrow:
-            if viewModel.isOpenActionActive && viewModel.openPrototypeMode == .appGrid {
-                viewModel.moveSelection(by: OpenAppGridView.columns)
-            } else if viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich {
+            if viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich {
                 viewModel.moveSelection(by: EmojiGridView.columns)
             } else {
                 viewModel.moveSelectionDown()
             }
             return true
         case kVK_UpArrow:
-            if viewModel.isOpenActionActive && viewModel.openPrototypeMode == .appGrid {
-                viewModel.moveSelection(by: -OpenAppGridView.columns)
-            } else if viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich {
+            if viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich {
                 viewModel.moveSelection(by: -EmojiGridView.columns)
             } else {
                 viewModel.moveSelectionUp()
             }
             return true
         case kVK_LeftArrow:
-            if ((viewModel.isOpenActionActive && viewModel.openPrototypeMode == .appGrid)
-                || (viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich))
-                && viewModel.targetQuery.isEmpty {
+            if viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich && viewModel.targetQuery.isEmpty {
                 viewModel.moveSelection(by: -1)
                 return true
             }
             return false
         case kVK_RightArrow:
-            if ((viewModel.isOpenActionActive && viewModel.openPrototypeMode == .appGrid)
-                || (viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich))
-                && viewModel.targetQuery.isEmpty {
+            if viewModel.activePrototypeKind == .emoji && viewModel.effectivePresentationMode == .rich && viewModel.targetQuery.isEmpty {
                 viewModel.moveSelection(by: 1)
                 return true
             }

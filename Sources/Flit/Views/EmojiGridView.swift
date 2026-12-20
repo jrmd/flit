@@ -175,7 +175,7 @@ public struct EmojiGridView: View {
                     }
                     .padding(10)
                 }
-                .scrollIndicators(.automatic)
+                .scrollIndicators(.hidden)
                 .onChange(of: viewModel.selectedIndex) { _, _ in
                     guard let target = activeItem else { return }
                     withAnimation(.easeOut(duration: 0.10)) {

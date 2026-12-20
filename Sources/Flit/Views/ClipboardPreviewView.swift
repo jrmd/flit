@@ -231,7 +231,7 @@ public struct ClipboardPreviewView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
             }
-            .scrollIndicators(.automatic)
+            .scrollIndicators(.hidden)
 
             if isCode {
                 let badge = ClipboardFormatters.looksLikeJSON(fullText) ? "JSON" : "Code"
@@ -325,7 +325,7 @@ public struct ClipboardPreviewView: View {
             }
             .padding(14)
         }
-        .scrollIndicators(.automatic)
+        .scrollIndicators(.hidden)
     }
 
     private func imagePreview(for payload: ClipboardItemPayload, palette: FlitPalette) -> some View {
@@ -411,7 +411,7 @@ public struct ClipboardPreviewView: View {
             }
             .padding(12)
         }
-        .scrollIndicators(.automatic)
+        .scrollIndicators(.hidden)
     }
 
     private func colorPreview(for payload: ClipboardItemPayload, palette: FlitPalette) -> some View {

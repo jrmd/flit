@@ -90,9 +90,6 @@ public struct LauncherRootView: View {
         .onChange(of: viewModel.presentationMode) { _, _ in
             reportCurrentContentSize()
         }
-        .onChange(of: viewModel.openPrototypeMode) { _, _ in
-            reportCurrentContentSize()
-        }
         .onChange(of: viewModel.visibleActionMatches.count) { _, _ in
             reportCurrentContentSize()
         }
@@ -104,7 +101,6 @@ public struct LauncherRootView: View {
         }
         .animation(.easeOut(duration: 0.14), value: viewModel.isDropdownVisible)
         .animation(.easeOut(duration: 0.14), value: viewModel.effectivePresentationMode)
-        .animation(.easeOut(duration: 0.14), value: viewModel.openPrototypeMode)
     }
 
     @ViewBuilder
@@ -129,73 +125,19 @@ public struct LauncherRootView: View {
 
         case .targetFilter:
             let rows = viewModel.visibleTargetMatches.map(CompactDropdownRow.from(target:))
-            VStack(spacing: 6) {
-                if viewModel.isOpenActionActive {
-                    switch viewModel.openPrototypeMode {
-                    case .expandedList:
-                        OpenExpandedListView(
-                            viewModel: viewModel,
-                            onSelectItem: { item in
-                                viewModel.selectTarget(item, executeImmediately: true)
-                            },
-                            onCycleMode: {
-                                viewModel.cycleOpenPrototypeMode()
-                            }
-                        )
-                    case .appGrid:
-                        OpenAppGridView(
-                            viewModel: viewModel,
-                            onSelectItem: { item in
-                                viewModel.selectTarget(item, executeImmediately: true)
-                            },
-                            onCycleMode: {
-                                viewModel.cycleOpenPrototypeMode()
-                            }
-                        )
-                    case .smartCompact:
-                        CompactDropdownView(
-                            width: FlitMetrics.targetDropdownWidth,
-                            rows: rows,
-                            selectedIndex: viewModel.selectedIndex
-                        ) { index in
-                            let items = viewModel.visibleTargetMatches
-                            guard items.indices.contains(index) else { return }
-                            viewModel.selectTarget(items[index], executeImmediately: false)
-                        }
-
-                        OpenPrototypeToggle(
-                            mode: .smartCompact,
-                            onSelectMode: { newMode in
-                                viewModel.setOpenPrototypeMode(newMode)
-                            },
-                            onCycle: {
-                                viewModel.cycleOpenPrototypeMode()
-                            }
-                        )
-                    }
-                } else if let prototypeKind = viewModel.activePrototypeKind,
-                          viewModel.effectivePresentationMode == .rich {
-                    // Rich views already embed PrototypeModeToggle in their footer.
-                    richPrototypeMount(kind: prototypeKind)
-                } else {
-                    CompactDropdownView(
-                        width: FlitMetrics.targetDropdownWidth,
-                        rows: rows,
-                        selectedIndex: viewModel.selectedIndex
-                    ) { index in
-                        let items = viewModel.visibleTargetMatches
-                        guard items.indices.contains(index) else { return }
-                        viewModel.selectTarget(items[index], executeImmediately: false)
-                    }
-
-                    if let prototypeKind = viewModel.activePrototypeKind {
-                        PrototypeModeToggle(
-                            kind: prototypeKind,
-                            mode: .compact
-                        ) {
-                            viewModel.togglePresentationMode()
-                        }
-                    }
+            if let prototypeKind = viewModel.activePrototypeKind,
+               viewModel.effectivePresentationMode == .rich {
+                // Rich views embed PrototypeModeToggle inside their docked footer.
+                richPrototypeMount(kind: prototypeKind)
+            } else {
+                CompactDropdownView(
+                    width: FlitMetrics.targetDropdownWidth,
+                    rows: rows,
+                    selectedIndex: viewModel.selectedIndex
+                ) { index in
+                    let items = viewModel.visibleTargetMatches
+                    guard items.indices.contains(index) else { return }
+                    viewModel.selectTarget(items[index], executeImmediately: false)
                 }
             }
 
@@ -284,24 +226,8 @@ public struct LauncherRootView: View {
                 + 2
             height += FlitMetrics.capsuleToDropdownGap + dropdownHeight
         } else if viewModel.state == .targetFilter {
-            if viewModel.isOpenActionActive {
-                switch viewModel.openPrototypeMode {
-                case .expandedList:
-                    width = max(width, OpenExpandedListView.popoverWidth)
-                    height += FlitMetrics.capsuleToDropdownGap + OpenExpandedListView.popoverHeight
-                case .appGrid:
-                    width = max(width, OpenAppGridView.popoverWidth)
-                    height += FlitMetrics.capsuleToDropdownGap + OpenAppGridView.popoverHeight
-                case .smartCompact:
-                    let count = max(1, min(FlitMetrics.maxCompactRows, viewModel.visibleTargetMatches.count))
-                    let dropdownHeight = FlitMetrics.dropdownPadding * 2
-                        + CGFloat(count) * FlitMetrics.rowHeight
-                        + CGFloat(max(0, count - 1)) * FlitMetrics.dropdownRowGap
-                        + 2
-                    height += FlitMetrics.capsuleToDropdownGap + dropdownHeight + 34
-                }
-            } else if let prototypeKind = viewModel.activePrototypeKind,
-                      viewModel.effectivePresentationMode == .rich {
+            if let prototypeKind = viewModel.activePrototypeKind,
+               viewModel.effectivePresentationMode == .rich {
                 switch prototypeKind {
                 case .emoji:
                     width = max(width, EmojiGridView.popoverWidth)
@@ -317,9 +243,6 @@ public struct LauncherRootView: View {
                     + CGFloat(max(0, count - 1)) * FlitMetrics.dropdownRowGap
                     + 2
                 height += FlitMetrics.capsuleToDropdownGap + dropdownHeight
-                if viewModel.activePrototypeKind != nil {
-                    height += 34
-                }
             }
         }
 

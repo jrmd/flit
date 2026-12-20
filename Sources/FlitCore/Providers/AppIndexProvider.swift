@@ -656,9 +656,6 @@ public final class AppIndexProvider: ActionProvider, Sendable {
     private static func emptyQueryScore(for entry: IndexedEntry) -> Double {
         switch entry.kind {
         case .app:
-            if entry.isRunning {
-                return 100
-            }
             if entry.path.hasPrefix("/System/") {
                 return 200
             }

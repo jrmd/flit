@@ -27,67 +27,6 @@ public enum PrototypePresentationMode: String, Sendable, Codable, Hashable, Case
     }
 }
 
-/// Presentation mode cycled via Command+G for the primary `Open` action.
-public enum OpenPrototypeMode: String, Sendable, Codable, CaseIterable, Identifiable {
-    case smartCompact
-    case expandedList
-    case appGrid
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .smartCompact: "Smart"
-        case .expandedList: "List"
-        case .appGrid: "Grid"
-        }
-    }
-
-    public var sfSymbol: String {
-        switch self {
-        case .smartCompact: "rectangle.stack"
-        case .expandedList: "list.bullet"
-        case .appGrid: "square.grid.3x3"
-        }
-    }
-
-    public var next: OpenPrototypeMode {
-        switch self {
-        case .smartCompact: .expandedList
-        case .expandedList: .appGrid
-        case .appGrid: .smartCompact
-        }
-    }
-}
-
-/// Filter pill selection shown in `OpenExpandedListView` and `OpenAppGridView` when the search field is empty.
-public enum OpenTargetFilter: String, Sendable, Codable, CaseIterable, Identifiable {
-    case notRunning
-    case all
-    case running
-    case files
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .notRunning: "Not Running"
-        case .all: "All"
-        case .running: "Running"
-        case .files: "Files"
-        }
-    }
-
-    public var sfSymbol: String {
-        switch self {
-        case .notRunning: "app.dashed"
-        case .all: "square.grid.2x2"
-        case .running: "bolt.circle"
-        case .files: "doc"
-        }
-    }
-}
-
 /// User-selectable appearance override used in Flit Settings.
 public enum AppearancePreference: String, Sendable, Codable, Hashable, CaseIterable {
     case system

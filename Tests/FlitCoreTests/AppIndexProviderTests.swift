@@ -186,8 +186,8 @@ struct AppIndexProviderTests {
         #expect(avgMs < thresholdMs, "directActions avg took \(avgMs)ms (limit: \(thresholdMs)ms)")
     }
 
-    @Test("Empty-query ordering places non-running user apps before system apps, running apps, and user files")
-    func emptyQueryOrdersUnlaunchedAppsFirst() async throws {
+    @Test("Empty-query ordering places user apps (running & non-running) before system apps, folders, and files")
+    func emptyQueryOrdersUserAppsFirst() async throws {
         let userAppsDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("flit-order-apps-\(UUID().uuidString)", isDirectory: true)
         let userFilesDir = FileManager.default.temporaryDirectory
@@ -219,36 +219,57 @@ struct AppIndexProviderTests {
         let targets = await provider.targets(for: openAction, query: "")
         #expect(!targets.isEmpty)
 
-        // Assign each item to its expected empty-query tier (0 = user non-running, 1 = system non-running, 2 = running, 3 = folder, 4 = file).
+        // Expected tiers: 0 = user apps (non-`/System/`, running or not), 1 = system apps (`/System/`), 2 = folders, 3 = files.
         func tier(of item: TargetItem) -> Int {
             switch item.payload {
             case .appURL(let url):
-                if item.kindHint == "Running" { return 2 }
                 return url.path.hasPrefix("/System/") ? 1 : 0
             case .folderURL:
-                return 3
+                return 2
             case .fileURL:
-                return 4
+                return 3
             default:
-                return 5
+                return 4
             }
         }
 
         let tiers = targets.map(tier)
-        #expect(tiers == tiers.sorted(), "Expected monotonic empty-query tier ordering, got non-monotonic tiers")
+        #expect(tiers == tiers.sorted(), "Expected monotonic empty-query tier ordering (user apps -> system apps -> folders -> files)")
 
-        // Confirm user non-running app appears at index 0 ahead of system apps, running apps, folder, and file.
         let userAppIndex = targets.firstIndex(where: { $0.title == "ZetaCustomApp" })
+        let firstSystemIndex = targets.firstIndex(where: {
+            if case .appURL(let url) = $0.payload { return url.path.hasPrefix("/System/") }
+            return false
+        })
         let folderIndex = targets.firstIndex(where: { $0.title == "SampleFolder" })
         let fileIndex = targets.firstIndex(where: { $0.title == "notes.txt" })
-        #expect(userAppIndex == 0)
+
+        #expect(userAppIndex != nil)
         #expect(folderIndex != nil)
         #expect(fileIndex != nil)
+        if let userAppIndex, let firstSystemIndex {
+            #expect(userAppIndex < firstSystemIndex)
+        }
+        if let firstSystemIndex, let folderIndex {
+            #expect(firstSystemIndex < folderIndex)
+        }
         if let folderIndex, let fileIndex {
             #expect(folderIndex < fileIndex)
         }
-        if let firstRunning = targets.firstIndex(where: { $0.kindHint == "Running" }), let folderIndex {
-            #expect(firstRunning < folderIndex)
+
+        // Running user apps (if any on the host) sit right alongside unlaunched user apps in tier 0, never buried below system apps.
+        let runningUserApps = targets.filter {
+            if case .appURL(let url) = $0.payload {
+                return !url.path.hasPrefix("/System/") && $0.kindHint == "Running"
+            }
+            return false
+        }
+        if let firstSystemIndex {
+            for running in runningUserApps {
+                if let idx = targets.firstIndex(where: { $0.id == running.id }) {
+                    #expect(idx < firstSystemIndex)
+                }
+            }
         }
     }
 }
