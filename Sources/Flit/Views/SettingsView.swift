@@ -70,10 +70,10 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
 
     public var preferredContentHeight: CGFloat {
         switch self {
-        case .general: 460
+        case .general: 525
         case .appearance: 400
-        case .pickers: 430
-        case .shortcuts: 540
+        case .pickers: 500
+        case .shortcuts: 590
         case .about: 300
         }
     }
@@ -163,6 +163,7 @@ public final class FlitSettingsStore {
         static let appearance = "flit.appearancePreference"
         static let defaultPresentationMode = "flit.defaultPresentationMode"
         static let menuBarIconStyle = "flit.menuBarIconStyle"
+        static let temperatureUnit = "flit.temperatureUnit"
     }
 
     private let defaults = UserDefaults.standard
@@ -200,8 +201,16 @@ public final class FlitSettingsStore {
         }
     }
 
+    public var temperatureUnit: TemperatureUnit {
+        didSet {
+            defaults.set(temperatureUnit.rawValue, forKey: Keys.temperatureUnit)
+            onTemperatureUnitChanged?(temperatureUnit)
+        }
+    }
+
     public var onAppearanceChanged: ((AppearancePreference) -> Void)?
     public var onPresentationModeChanged: ((PrototypePresentationMode) -> Void)?
+    public var onTemperatureUnitChanged: ((TemperatureUnit) -> Void)?
 
     private init() {
         if defaults.object(forKey: Keys.hotKeyEnabled) == nil {
@@ -223,6 +232,10 @@ public final class FlitSettingsStore {
         let storedIconStyle = defaults.string(forKey: Keys.menuBarIconStyle)
             .flatMap(MenuBarIconStyle.init(rawValue:))
         self.menuBarIconStyle = storedIconStyle ?? .monochrome
+
+        let storedTemperature = defaults.string(forKey: Keys.temperatureUnit)
+            .flatMap(TemperatureUnit.init(rawValue:))
+        self.temperatureUnit = storedTemperature ?? .automatic
     }
 }
 
@@ -241,6 +254,7 @@ public struct SettingsView: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
+    @State private var locationPermission: (isGranted: Bool, statusText: String) = CoreLocationProvider.locationAuthorizationStatus()
     @State private var isRecordingShortcut: Bool = false
     @State private var recordingMonitor: Any?
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
@@ -322,10 +336,12 @@ public struct SettingsView: View {
         .preferredColorScheme(resolvedColorScheme)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             isAccessibilityTrusted = AXIsProcessTrusted()
+            locationPermission = CoreLocationProvider.locationAuthorizationStatus()
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
         }
         .onAppear {
             isAccessibilityTrusted = AXIsProcessTrusted()
+            locationPermission = CoreLocationProvider.locationAuthorizationStatus()
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
             refreshStats()
         }
@@ -466,6 +482,18 @@ public struct SettingsView: View {
                     onCheckAgain: { isAccessibilityTrusted = AXIsProcessTrusted() },
                     onOpenSettings: openAccessibilitySettings
                 )
+
+                FlitPermissionRow(
+                    symbol: "location.fill",
+                    colors: [Color.cyan, Color.blue],
+                    title: "Location",
+                    subtitle: locationPermission.isGranted
+                        ? "Used only when you request local weather."
+                        : "\(locationPermission.statusText). Requested only on demand for local weather.",
+                    granted: locationPermission.isGranted,
+                    onCheckAgain: { locationPermission = CoreLocationProvider.locationAuthorizationStatus() },
+                    onOpenSettings: openLocationSettings
+                )
             }
         }
         .formStyle(.grouped)
@@ -601,6 +629,24 @@ public struct SettingsView: View {
                 Text("Press ⌘G while viewing Emojis or Clipboard to switch live.")
             }
 
+            Section("Weather") {
+                LabeledContent {
+                    Picker("Temperature", selection: $settings.temperatureUnit) {
+                        ForEach(TemperatureUnit.allCases) { unit in
+                            Text(unit.displayName).tag(unit)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                } label: {
+                    SettingLabel(
+                        title: "Temperature",
+                        subtitle: "Toggle live on any weather card with ⌘U."
+                    )
+                }
+            }
+
             Section("Application Index") {
                 LabeledContent("Indexed applications") {
                     HStack(spacing: 8) {
@@ -682,6 +728,8 @@ public struct SettingsView: View {
             ("240*12", "Inline calculator"),
             ("100 usd to gbp", "Convert currencies live"),
             ("3pm pst", "Convert time to local time"),
+            ("time", "World clock by city or country"),
+            ("weather", "Live weather & 5-day forecast"),
             ("emoji", "Emoji picker"),
             ("clip", "Clipboard history"),
             ("caffeinate", "Keep Mac awake"),
@@ -869,6 +917,12 @@ public struct SettingsView: View {
     private func openAccessibilitySettings() {
         PasteController.requestAccessibilityPermission()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func openLocationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
             NSWorkspace.shared.open(url)
         }
     }

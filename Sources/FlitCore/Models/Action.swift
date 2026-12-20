@@ -24,6 +24,7 @@ public enum ActionKind: String, Sendable, Codable, Hashable, CaseIterable {
     case calculator
     case currency
     case timeZone
+    case weather
     case custom
 }
 
@@ -106,17 +107,20 @@ public struct ExecutionFeedback: Sendable, Codable, Equatable {
     public let kind: Kind
     public let didCopyFallback: Bool
     public let shouldDismiss: Bool
+    public let weatherReport: WeatherReport?
 
     public init(
         message: String,
         kind: Kind = .success,
         didCopyFallback: Bool = false,
-        shouldDismiss: Bool = true
+        shouldDismiss: Bool = true,
+        weatherReport: WeatherReport? = nil
     ) {
         self.message = message
         self.kind = kind
         self.didCopyFallback = didCopyFallback
         self.shouldDismiss = shouldDismiss
+        self.weatherReport = weatherReport
     }
 
     public static func success(_ message: String, shouldDismiss: Bool = true) -> ExecutionFeedback {

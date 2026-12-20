@@ -352,6 +352,7 @@ final class FlitLauncherController {
     let calculatorProvider: CalculatorProvider
     let currencyConverter: CurrencyConverterProvider
     let timeZoneConverter: TimeZoneConverterProvider
+    let weatherProvider: WeatherProvider
     let settingsActionProvider: SettingsActionProvider
 
     let panelVisibility = FlitPanelVisibility(isVisible: false)
@@ -367,12 +368,14 @@ final class FlitLauncherController {
         let calculatorProvider = CalculatorProvider()
         let currencyConverter = CurrencyConverterProvider()
         let timeZoneConverter = TimeZoneConverterProvider()
+        let weatherProvider = WeatherProvider()
         let settingsActionProvider = SettingsActionProvider()
 
         let registry = ActionRegistry(providers: [
             calculatorProvider,
             currencyConverter,
             timeZoneConverter,
+            weatherProvider,
             appIndex,
             finderContext,
             systemCommands,
@@ -394,6 +397,7 @@ final class FlitLauncherController {
         self.calculatorProvider = calculatorProvider
         self.currencyConverter = currencyConverter
         self.timeZoneConverter = timeZoneConverter
+        self.weatherProvider = weatherProvider
         self.settingsActionProvider = settingsActionProvider
 
         self.registry = registry
@@ -404,6 +408,7 @@ final class FlitLauncherController {
             frecency: frecency,
             defaultPresentationMode: settings.defaultPresentationMode
         )
+        self.viewModel.temperatureUnit = settings.temperatureUnit
         self.panel = LauncherPanel()
     }
 
@@ -419,6 +424,9 @@ final class FlitLauncherController {
         settings.onPresentationModeChanged = { [weak self] mode in
             self?.viewModel.defaultPresentationMode = mode
             self?.viewModel.setPresentationMode(mode)
+        }
+        settings.onTemperatureUnitChanged = { [weak self] unit in
+            self?.viewModel.temperatureUnit = unit
         }
 
         viewModel.caffeinateStatusProvider = { [caffeinate] in
@@ -526,6 +534,13 @@ final class FlitLauncherController {
         // ⌘G toggles Compact ↔ Rich prototype mode.
         if keyCode == kVK_ANSI_G, flags == [.command] {
             viewModel.togglePresentationMode()
+            return true
+        }
+
+        // ⌘U toggles °C / °F on an active Weather card.
+        if keyCode == kVK_ANSI_U, flags == [.command],
+           viewModel.activeWeatherReport != nil {
+            viewModel.toggleTemperatureUnit()
             return true
         }
 

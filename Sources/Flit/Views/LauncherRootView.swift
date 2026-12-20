@@ -63,14 +63,33 @@ public struct LauncherRootView: View {
         VStack(spacing: FlitMetrics.capsuleToDropdownGap) {
             CapsuleBarView(viewModel: viewModel, focusRequestID: viewModel.focusRequestID)
 
-            if viewModel.isDropdownVisible {
+            if let report = viewModel.activeWeatherReport {
+                WeatherDetailView(
+                    report: report,
+                    temperatureUnit: viewModel.temperatureUnit,
+                    onToggleUnit: {
+                        viewModel.toggleTemperatureUnit()
+                    },
+                    onCopySummary: {
+                        Task { await viewModel.copyActiveWeatherSummary() }
+                    }
+                )
+                .transition(
+                    .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                )
+            } else if viewModel.isExecuting && viewModel.selectedAction?.kind == .weather {
+                weatherLoadingPill
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if viewModel.isDropdownVisible {
                 dropdownSurface
                     .transition(
                         .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
                     )
             }
 
-            if let feedback = viewModel.lastFeedback, !feedback.shouldDismiss {
+            if viewModel.activeWeatherReport == nil,
+               let feedback = viewModel.lastFeedback,
+               !feedback.shouldDismiss {
                 feedbackBanner(feedback)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
@@ -99,8 +118,15 @@ public struct LauncherRootView: View {
         .onChange(of: viewModel.lastFeedback) { _, _ in
             reportCurrentContentSize()
         }
+        .onChange(of: viewModel.activeWeatherReport) { _, _ in
+            reportCurrentContentSize()
+        }
+        .onChange(of: viewModel.isExecuting) { _, _ in
+            reportCurrentContentSize()
+        }
         .animation(.easeOut(duration: 0.14), value: viewModel.isDropdownVisible)
         .animation(.easeOut(duration: 0.14), value: viewModel.effectivePresentationMode)
+        .animation(.easeOut(duration: 0.14), value: viewModel.activeWeatherReport != nil)
     }
 
     @ViewBuilder
@@ -176,6 +202,36 @@ public struct LauncherRootView: View {
         }
     }
 
+    private var weatherLoadingPill: some View {
+        let palette = activePalette
+        return HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Fetching weather…")
+                .font(FlitTypography.rowTitle)
+                .foregroundStyle(palette.inkSecondary)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 36)
+        .background {
+            ZStack {
+                LiquidGlassSurface(cornerRadius: 18)
+                Capsule(style: .continuous)
+                    .fill(palette.dropdownBg)
+            }
+        }
+        .overlay {
+            Capsule(style: .continuous)
+                .strokeBorder(palette.dropdownBorder, lineWidth: 1)
+        }
+        .shadow(
+            color: palette.capsuleShadow,
+            radius: 10,
+            x: 0,
+            y: 4
+        )
+    }
+
     private func feedbackBanner(_ feedback: ExecutionFeedback) -> some View {
         let palette = activePalette
         let iconName: String = switch feedback.kind {
@@ -218,7 +274,12 @@ public struct LauncherRootView: View {
             width = FlitMetrics.actionCapsuleWidth
         }
 
-        if viewModel.state == .actionMatches {
+        if viewModel.activeWeatherReport != nil {
+            width = max(width, WeatherDetailView.popoverWidth)
+            height += FlitMetrics.capsuleToDropdownGap + WeatherDetailView.popoverHeight
+        } else if viewModel.isExecuting && viewModel.selectedAction?.kind == .weather {
+            height += FlitMetrics.capsuleToDropdownGap + 36
+        } else if viewModel.state == .actionMatches {
             let count = max(1, min(FlitMetrics.maxCompactRows, viewModel.visibleActionMatches.count))
             let dropdownHeight = FlitMetrics.dropdownPadding * 2
                 + CGFloat(count) * FlitMetrics.rowHeight
@@ -246,7 +307,9 @@ public struct LauncherRootView: View {
             }
         }
 
-        if let feedback = viewModel.lastFeedback, !feedback.shouldDismiss {
+        if viewModel.activeWeatherReport == nil,
+           let feedback = viewModel.lastFeedback,
+           !feedback.shouldDismiss {
             height += 38
         }
 

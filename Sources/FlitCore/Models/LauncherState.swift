@@ -71,6 +71,10 @@ public final class LauncherViewModel {
     public private(set) var isLoadingTargets: Bool = false
     public private(set) var isExecuting: Bool = false
     public private(set) var lastFeedback: ExecutionFeedback?
+    public private(set) var activeWeatherReport: WeatherReport?
+    public var temperatureUnit: TemperatureUnit = .automatic
+    /// Optional override for copying the active weather report summary (tests inject a recorder).
+    public var weatherCopyHandler: (@Sendable (String) async -> Void)?
     /// Monotonically incremented whenever the active text field should reclaim focus immediately.
     public private(set) var focusRequestID: UInt64 = 0
 
@@ -192,6 +196,7 @@ public final class LauncherViewModel {
         cancelTasks()
         previousFrontmostApp = previousApp
         lastFeedback = nil
+        activeWeatherReport = nil
         isExecuting = false
         isUpdatingProgrammatically = true
         actionQuery = ""
@@ -225,6 +230,7 @@ public final class LauncherViewModel {
         selectedIndex = 0
         actionMatches = []
         targetMatches = []
+        activeWeatherReport = nil
         emojiCategoryFilter = .all
         state = .idleAction
     }
@@ -258,6 +264,7 @@ public final class LauncherViewModel {
             selectedIndex = min(selectedIndex + 1, count - 1)
         case .readyToRun:
             if selectedAction?.requiresTarget == true {
+                activeWeatherReport = nil
                 state = .targetFilter
                 focusRequestID &+= 1
             }
@@ -273,6 +280,7 @@ public final class LauncherViewModel {
             selectedIndex = max(0, selectedIndex - 1)
         case .readyToRun:
             if selectedAction?.requiresTarget == true {
+                activeWeatherReport = nil
                 state = .targetFilter
                 focusRequestID &+= 1
             }
@@ -327,6 +335,7 @@ public final class LauncherViewModel {
             unlockTargetToAction()
         case .readyToRun:
             if let action = selectedAction, action.requiresTarget {
+                activeWeatherReport = nil
                 selectedTarget = nil
                 state = .targetFilter
                 focusRequestID &+= 1
@@ -367,9 +376,39 @@ public final class LauncherViewModel {
         selectedIndex = 0
     }
 
+    /// Toggles the active temperature unit between Celsius and Fahrenheit (`⌘U`).
+    public func toggleTemperatureUnit() {
+        temperatureUnit = temperatureUnit.toggled
+    }
+
+    /// Copies the currently displayed weather summary, clears the card, and dismisses the panel.
+    @discardableResult
+    public func copyActiveWeatherSummary() async -> ExecutionFeedback? {
+        guard let report = activeWeatherReport else { return nil }
+        let summary = report.summaryText(unit: temperatureUnit)
+        if let weatherCopyHandler {
+            await weatherCopyHandler(summary)
+        } else {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(summary, forType: .string)
+            pasteboard.addTypes([ClipboardStore.selfWrittenPasteboardType], owner: nil)
+            pasteboard.setString("weather", forType: ClipboardStore.selfWrittenPasteboardType)
+        }
+        let feedback = ExecutionFeedback.success("Copied weather for \(report.locationName)", shouldDismiss: true)
+        lastFeedback = feedback
+        activeWeatherReport = nil
+        onDismiss?()
+        return feedback
+    }
+
     /// Handles `Return`: locks a target-requiring action if still in stage 1, otherwise executes.
     @discardableResult
     public func handleReturn() async -> ExecutionFeedback? {
+        if activeWeatherReport != nil {
+            return await copyActiveWeatherSummary()
+        }
+
         switch state {
         case .idleAction:
             cancelActionDebounce()
@@ -410,6 +449,15 @@ public final class LauncherViewModel {
     /// 2. Unlocks target back to Action editing (`.targetFilter` / `.readyToRun` -> `.idleAction`)
     /// 3. Dismisses panel (`.idleAction` -> `onDismiss?()`)
     public func handleEscape() {
+        if activeWeatherReport != nil {
+            activeWeatherReport = nil
+            selectedTarget = nil
+            state = .targetFilter
+            focusRequestID &+= 1
+            scheduleTargetReload(query: targetQuery)
+            return
+        }
+
         switch state {
         case .actionMatches:
             cancelActionDebounce()
@@ -483,6 +531,7 @@ public final class LauncherViewModel {
         selectedTarget = nil
         targetMatches = []
         selectedIndex = 0
+        activeWeatherReport = nil
         emojiCategoryFilter = .all
         presentationMode = defaultPresentationMode
         state = .idleAction
@@ -546,6 +595,12 @@ public final class LauncherViewModel {
                 onRequestHideForPaste: onRequestHideForPaste
             )
             lastFeedback = feedback
+            if let report = feedback.weatherReport {
+                activeWeatherReport = report
+                selectedTarget = target
+                state = .readyToRun
+                return feedback
+            }
             await refreshFrecencyCache()
             if action.kind == .caffeinate {
                 await refreshCaffeinateStatus()
@@ -600,6 +655,7 @@ public final class LauncherViewModel {
 
     private func handleTargetQueryChanged() {
         guard let action = selectedAction, action.requiresTarget else { return }
+        activeWeatherReport = nil
         if state == .readyToRun {
             selectedTarget = nil
             state = .targetFilter

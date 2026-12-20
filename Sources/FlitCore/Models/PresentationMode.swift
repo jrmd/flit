@@ -42,6 +42,51 @@ public enum AppearancePreference: String, Sendable, Codable, Hashable, CaseItera
     }
 }
 
+/// Temperature display preference used by `WeatherDetailView` and Settings (`⌘U` toggles live).
+public enum TemperatureUnit: String, CaseIterable, Identifiable, Sendable, Codable {
+    case automatic
+    case celsius
+    case fahrenheit
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .celsius: "Celsius (°C)"
+        case .fahrenheit: "Fahrenheit (°F)"
+        }
+    }
+
+    public var resolvedUsesFahrenheit: Bool {
+        switch self {
+        case .fahrenheit:
+            true
+        case .celsius:
+            false
+        case .automatic:
+            Locale.current.measurementSystem == .us
+        }
+    }
+
+    public var shortSymbol: String {
+        resolvedUsesFahrenheit ? "°F" : "°C"
+    }
+
+    public var toggled: TemperatureUnit {
+        resolvedUsesFahrenheit ? .celsius : .fahrenheit
+    }
+
+    public func convertedValue(fromCelsius celsius: Double) -> Double {
+        resolvedUsesFahrenheit ? (celsius * 9.0 / 5.0 + 32.0) : celsius
+    }
+
+    public func format(celsius: Double, includeUnit: Bool = true) -> String {
+        let rounded = Int(convertedValue(fromCelsius: celsius).rounded())
+        return includeUnit ? "\(rounded)\(shortSymbol)" : "\(rounded)°"
+    }
+}
+
 /// Category filter tabs shown in the rich Emoji Grid prototype.
 public enum EmojiCategory: String, Sendable, Codable, Hashable, CaseIterable, Identifiable {
     case all

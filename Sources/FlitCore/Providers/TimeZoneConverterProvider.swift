@@ -40,6 +40,7 @@ public struct TimeZoneConversionResult: Sendable, Equatable {
 public final class TimeZoneConverterProvider: ActionProvider, Sendable {
     public static let providerID = "TimeZoneConverterProvider"
     public static let actionID = "timezone-result"
+    public static let worldTimeActionID = "world-time"
 
     public let id: String = TimeZoneConverterProvider.providerID
     private let localTimeZoneProvider: @Sendable () -> TimeZone
@@ -59,11 +60,52 @@ public final class TimeZoneConverterProvider: ActionProvider, Sendable {
     // MARK: - ActionProvider
 
     public func actions() -> [FlitAction] {
-        []
+        [
+            FlitAction(
+                id: Self.worldTimeActionID,
+                title: "Time",
+                aliases: ["world clock", "clock", "timezone", "tz", "time in"],
+                subtitle: "Check live time in any city or country",
+                kind: .timeZone,
+                icon: .sfSymbol(name: "globe.americas.fill"),
+                requiresTarget: true,
+                placeholder: "City or country...",
+                providerID: id,
+                basePriority: 82
+            )
+        ]
+    }
+
+    public func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
+        guard action.id == Self.worldTimeActionID else { return nil }
+        let now = nowProvider()
+        let localTZ = localTimeZoneProvider()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let locations = trimmed.isEmpty
+            ? WorldLocationCatalog.popularLocations
+            : WorldLocationCatalog.search(query: trimmed, limit: 25)
+
+        return locations.map { loc in
+            let tz = TimeZone(identifier: loc.timeZoneIdentifier) ?? localTZ
+            let formattedTime = format12Hour(date: now, in: tz)
+            let dayOffset = calendarDayOffset(of: now, from: localTZ, to: tz)
+            let diffText = formatHourDifference(from: localTZ, to: tz, at: now)
+            let timeWithRollover = dayOffset == 0
+                ? formattedTime
+                : (dayOffset > 0 ? "\(formattedTime) (+\(dayOffset)d)" : "\(formattedTime) (\(dayOffset)d)")
+            return TargetItem(
+                id: "world-time:\(loc.id)",
+                title: loc.displayName,
+                subtitle: loc.timeZoneIdentifier,
+                kindHint: "\(timeWithRollover) · \(diffText)",
+                icon: .sfSymbol(name: "clock"),
+                payload: .worldLocation(loc)
+            )
+        }
     }
 
     public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
-        []
+        targetsSync(for: action, query: query) ?? []
     }
 
     public func directActions(for query: String, limit: Int) -> [ActionMatch] {
@@ -97,27 +139,33 @@ public final class TimeZoneConverterProvider: ActionProvider, Sendable {
     }
 
     public func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {
-        let rawText: String
-        switch target?.payload ?? action.directPayload {
+        let payload = target?.payload ?? action.directPayload
+        let copyText: String
+        switch payload {
+        case .worldLocation(let loc):
+            let now = nowProvider()
+            let tz = TimeZone(identifier: loc.timeZoneIdentifier) ?? localTimeZoneProvider()
+            let formattedTime = format12Hour(date: now, in: tz)
+            copyText = "\(loc.city): \(formattedTime)"
         case .text(let value):
-            rawText = value
+            copyText = value
         default:
-            throw FlitActionError.invalidPayload(expected: "text")
+            throw FlitActionError.invalidPayload(expected: "worldLocation or text")
         }
 
         if let copyHandler {
-            await copyHandler(rawText)
+            await copyHandler(copyText)
         } else {
             await MainActor.run {
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
-                pasteboard.setString(rawText, forType: .string)
+                pasteboard.setString(copyText, forType: .string)
                 pasteboard.addTypes([ClipboardStore.selfWrittenPasteboardType], owner: nil)
                 pasteboard.setString("timezone", forType: ClipboardStore.selfWrittenPasteboardType)
             }
         }
 
-        return .success("Copied \(rawText)", shouldDismiss: true)
+        return .success("Copied \(copyText)", shouldDismiss: true)
     }
 
     // MARK: - Conversion Engine

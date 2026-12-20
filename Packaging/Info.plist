@@ -32,6 +32,10 @@
     <string>NSApplication</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Flit reads the active Finder folder so file actions can target it directly.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>Flit uses your current location only when you request local weather.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Flit uses your current location only when you request local weather.</string>
     <key>NSHumanReadableCopyright</key>
     <string>Flit Launcher</string>
 </dict>

@@ -147,6 +147,107 @@ public struct ClipboardItemPayload: Identifiable, Sendable, Codable, Hashable {
     }
 }
 
+/// One day in a 5-day weather forecast rendered inside `WeatherDetailView`.
+public struct DailyForecast: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let weekdayLabel: String
+    public let weatherCode: Int
+    public let sfSymbol: String
+    public let highC: Double
+    public let lowC: Double
+    public let precipProbability: Int
+
+    public init(
+        id: String,
+        weekdayLabel: String,
+        weatherCode: Int,
+        sfSymbol: String,
+        highC: Double,
+        lowC: Double,
+        precipProbability: Int
+    ) {
+        self.id = id
+        self.weekdayLabel = weekdayLabel
+        self.weatherCode = weatherCode
+        self.sfSymbol = sfSymbol
+        self.highC = highC
+        self.lowC = lowC
+        self.precipProbability = precipProbability
+    }
+}
+
+/// Complete current-weather and 5-day forecast snapshot returned by `WeatherProvider`.
+public struct WeatherReport: Equatable, Hashable, Codable, Sendable {
+    public let locationName: String
+    public let country: String
+    public let latitude: Double
+    public let longitude: Double
+    public let timeZoneIdentifier: String
+    public let currentTempC: Double
+    public let feelsLikeC: Double
+    public let humidityPercent: Int
+    public let windSpeedKmh: Double
+    public let precipitationProbability: Int
+    public let weatherCode: Int
+    public let conditionText: String
+    public let sfSymbol: String
+    public let isDay: Bool
+    public let fetchedAt: Date
+    public let daily: [DailyForecast]
+
+    public init(
+        locationName: String,
+        country: String,
+        latitude: Double,
+        longitude: Double,
+        timeZoneIdentifier: String,
+        currentTempC: Double,
+        feelsLikeC: Double,
+        humidityPercent: Int,
+        windSpeedKmh: Double,
+        precipitationProbability: Int,
+        weatherCode: Int,
+        conditionText: String,
+        sfSymbol: String,
+        isDay: Bool,
+        fetchedAt: Date = .now,
+        daily: [DailyForecast]
+    ) {
+        self.locationName = locationName
+        self.country = country
+        self.latitude = latitude
+        self.longitude = longitude
+        self.timeZoneIdentifier = timeZoneIdentifier
+        self.currentTempC = currentTempC
+        self.feelsLikeC = feelsLikeC
+        self.humidityPercent = humidityPercent
+        self.windSpeedKmh = windSpeedKmh
+        self.precipitationProbability = precipitationProbability
+        self.weatherCode = weatherCode
+        self.conditionText = conditionText
+        self.sfSymbol = sfSymbol
+        self.isDay = isDay
+        self.fetchedAt = fetchedAt
+        self.daily = daily
+    }
+
+    public func summaryText(unit: TemperatureUnit) -> String {
+        let temp = unit.format(celsius: currentTempC)
+        let feels = unit.format(celsius: feelsLikeC)
+        let wind = unit.resolvedUsesFahrenheit
+            ? "\(Int((windSpeedKmh * 0.621371).rounded())) mph"
+            : "\(Int(windSpeedKmh.rounded())) km/h"
+        let location = country.isEmpty || locationName.caseInsensitiveCompare(country) == .orderedSame
+            ? locationName
+            : "\(locationName), \(country)"
+        var parts = ["\(location): \(temp), \(conditionText)", "Feels like \(feels)", "Humidity \(humidityPercent)%", "Wind \(wind)"]
+        if let today = daily.first {
+            parts.append("H \(unit.format(celsius: today.highC, includeUnit: false)) / L \(unit.format(celsius: today.lowC, includeUnit: false))")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Typed payload carried by a `TargetItem`.
 public enum TargetPayload: Sendable, Codable, Hashable {
     case appURL(URL)
@@ -156,6 +257,9 @@ public enum TargetPayload: Sendable, Codable, Hashable {
     case caffeinateDuration(CaffeinateDuration)
     case emoji(EmojiPayload)
     case clipboardItem(ClipboardItemPayload)
+    case worldLocation(WorldLocation)
+    case currentLocationWeather
+    case customWeatherQuery(String)
     case text(String)
 }
 
