@@ -124,10 +124,12 @@ public struct WeatherDetailView: View {
 
         return HStack(alignment: .center, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: report.sfSymbol)
-                    .symbolRenderingMode(.multicolor)
-                    .font(.system(size: 42, weight: .regular))
-                    .frame(width: 52, height: 52)
+                WeatherIconView(
+                    weatherCode: report.weatherCode,
+                    isDay: report.isDay,
+                    fallbackSFSymbol: report.sfSymbol,
+                    size: 54
+                )
 
                 HStack(alignment: .top, spacing: 1) {
                     Text("\(numericTemp)°")
@@ -284,10 +286,12 @@ public struct WeatherDetailView: View {
                 .foregroundStyle(isToday ? palette.inkPrimary : palette.inkSecondary)
                 .lineLimit(1)
 
-            Image(systemName: day.sfSymbol)
-                .symbolRenderingMode(.multicolor)
-                .font(.system(size: 19, weight: .regular))
-                .frame(width: 26, height: 24)
+            WeatherIconView(
+                weatherCode: day.weatherCode,
+                isDay: true,
+                fallbackSFSymbol: day.sfSymbol,
+                size: 28
+            )
 
             HStack(spacing: 5) {
                 Text(temperatureUnit.format(celsius: day.highC, includeUnit: false))

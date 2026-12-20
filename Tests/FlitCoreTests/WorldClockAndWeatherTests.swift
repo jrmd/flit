@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import FlitCore
@@ -300,5 +301,70 @@ struct WorldClockAndWeatherTests {
         let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         #expect((plist?["NSLocationUsageDescription"] as? String)?.isEmpty == false)
         #expect((plist?["NSLocationWhenInUseUsageDescription"] as? String)?.isEmpty == false)
+    }
+
+    @Test("All 14 pixel-dithered weather icons exist, are 128x128 transparent PNGs, and cover all WMO codes")
+    func weatherIconAssetsAndWMOMapping() throws {
+        let expectedFiles = [
+            "weather-clear-day.png",
+            "weather-clear-night.png",
+            "weather-partly-cloudy-day.png",
+            "weather-partly-cloudy-night.png",
+            "weather-cloudy.png",
+            "weather-fog.png",
+            "weather-drizzle.png",
+            "weather-rain.png",
+            "weather-heavy-rain.png",
+            "weather-showers-day.png",
+            "weather-showers-night.png",
+            "weather-sleet.png",
+            "weather-snow.png",
+            "weather-thunderstorm.png",
+        ]
+
+        let sourceDir = URL(fileURLWithPath: "/Users/jerome/Work/flit/Sources/Flit/Resources", isDirectory: true)
+        let bundleDir = URL(fileURLWithPath: "/Users/jerome/Work/flit/build/Flit.app/Contents/Resources", isDirectory: true)
+
+        for name in expectedFiles {
+            let sourceURL = sourceDir.appendingPathComponent(name)
+            let bundleURL = bundleDir.appendingPathComponent(name)
+            #expect(FileManager.default.fileExists(atPath: sourceURL.path), "Missing source icon: \(name)")
+            #expect(FileManager.default.fileExists(atPath: bundleURL.path), "Missing bundled icon: \(name)")
+
+            let data = try Data(contentsOf: bundleURL)
+            // Verify PNG magic signature.
+            #expect(Array(data.prefix(8)) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], "Not a valid PNG: \(name)")
+
+            guard let rep = NSBitmapImageRep(data: data) else {
+                Issue.record("Failed to decode NSBitmapImageRep for \(name)")
+                continue
+            }
+            #expect(rep.pixelsWide == 128, "Expected width 128 for \(name), got \(rep.pixelsWide)")
+            #expect(rep.pixelsHigh == 128, "Expected height 128 for \(name), got \(rep.pixelsHigh)")
+
+            // Confirm image contains transparent pixels (alpha == 0) and non-transparent pixels.
+            var hasTransparent = false
+            var hasOpaque = false
+            for y in stride(from: 0, to: 128, by: 4) {
+                for x in stride(from: 0, to: 128, by: 4) {
+                    let alpha = rep.colorAt(x: x, y: y)?.alphaComponent ?? 1.0
+                    if alpha == 0 { hasTransparent = true }
+                    if alpha > 0.5 { hasOpaque = true }
+                    if hasTransparent && hasOpaque { break }
+                }
+                if hasTransparent && hasOpaque { break }
+            }
+            #expect(hasTransparent, "Expected transparent background pixels in \(name)")
+            #expect(hasOpaque, "Expected opaque artwork pixels in \(name)")
+        }
+
+        let wmoCodes = [0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99]
+        for code in wmoCodes {
+            for isDay in [true, false] {
+                let mapped = OpenMeteoWeatherClient.mapWMOCode(code, isDay: isDay)
+                #expect(!mapped.condition.isEmpty, "Empty condition for WMO \(code) isDay=\(isDay)")
+                #expect(!mapped.sfSymbol.isEmpty, "Empty sfSymbol for WMO \(code) isDay=\(isDay)")
+            }
+        }
     }
 }
