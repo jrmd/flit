@@ -13,17 +13,20 @@ public struct WeatherDetailView: View {
     public let temperatureUnit: TemperatureUnit
     public let onToggleUnit: () -> Void
     public let onCopySummary: () -> Void
+    public let onBack: (() -> Void)?
 
     public init(
         report: WeatherReport,
         temperatureUnit: TemperatureUnit,
         onToggleUnit: @escaping () -> Void,
-        onCopySummary: @escaping () -> Void
+        onCopySummary: @escaping () -> Void,
+        onBack: (() -> Void)? = nil
     ) {
         self.report = report
         self.temperatureUnit = temperatureUnit
         self.onToggleUnit = onToggleUnit
         self.onCopySummary = onCopySummary
+        self.onBack = onBack
     }
 
     private var todayForecast: DailyForecast? {
@@ -334,7 +337,15 @@ public struct WeatherDetailView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(palette.inkMuted)
 
-            keyHint(keycap: "Esc", label: "Back", palette: palette)
+            if let onBack {
+                Button(action: onBack) {
+                    keyHint(keycap: "Esc", label: "Back", palette: palette)
+                }
+                .buttonStyle(.plain)
+                .help("Back to city search (Esc)")
+            } else {
+                keyHint(keycap: "Esc", label: "Back", palette: palette)
+            }
 
             Spacer(minLength: 8)
 

@@ -260,6 +260,7 @@ public enum TargetPayload: Sendable, Codable, Hashable {
     case worldLocation(WorldLocation)
     case currentLocationWeather
     case customWeatherQuery(String)
+    case pluginItem(PluginItemPayload)
     case text(String)
 }
 

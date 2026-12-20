@@ -1,0 +1,76 @@
+name: Flit
+options:
+  bundleIdPrefix: com.bonusobjective
+  developmentLanguage: en
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.8.0
+  FlitCore:
+    path: .
+targets:
+  FlitApp:
+    type: application
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Sources/Flit
+        excludes:
+          - Resources
+      - path: Packaging/AppIcon.icns
+        buildPhase: resources
+        type: file
+    postBuildScripts:
+      - name: Copy PNG resources
+        script: |
+          set -euo pipefail
+          RES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          mkdir -p "$RES_DIR"
+          cp "${SRCROOT}/Sources/Flit/Resources/"*.png "$RES_DIR/"
+        basedOnDependencyAnalysis: false
+    dependencies:
+      - package: Sparkle
+        product: Sparkle
+      - package: FlitCore
+        product: FlitCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bonusobjective.flit
+        PRODUCT_NAME: Flit
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        SWIFT_VERSION: "6.0"
+        INFOPLIST_FILE: project/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Packaging/Flit.entitlements
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: DQG6RVCCWV
+        CODE_SIGN_IDENTITY: "Apple Development"
+        ENABLE_HARDENED_RUNTIME: YES
+        ARCHS: arm64
+        REMOVE_HEADERS_FROM_EMBEDDED_BUNDLES: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+          PRODUCT_BUNDLE_IDENTIFIER: com.bonusobjective.flit.dev
+          PRODUCT_NAME: "Flit (dev)"
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: wholemodule
+          DEAD_CODE_STRIPPING: YES
+          GCC_OPTIMIZATION_LEVEL: s
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+schemes:
+  FlitApp:
+    build:
+      targets:
+        FlitApp: all
+    archive:
+      config: Release

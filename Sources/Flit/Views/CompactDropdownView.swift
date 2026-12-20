@@ -151,6 +151,7 @@ public struct CompactDropdownRow: Identifiable, Sendable, Equatable {
         case .currency: hint = "Currency"
         case .timeZone: hint = "Time"
         case .weather: hint = "Weather"
+        case .plugin: hint = "Plugin"
         case .custom: hint = "Action"
         }
         return CompactDropdownRow(

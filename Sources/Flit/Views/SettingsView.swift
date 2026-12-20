@@ -43,6 +43,7 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
     case general
     case appearance
     case pickers
+    case plugins
     case shortcuts
     case about
 
@@ -53,6 +54,7 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .general: "General"
         case .appearance: "Appearance"
         case .pickers: "Pickers"
+        case .plugins: "Plugins"
         case .shortcuts: "Shortcuts"
         case .about: "About"
         }
@@ -63,6 +65,7 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .general: "gearshape"
         case .appearance: "paintbrush"
         case .pickers: "square.grid.2x2"
+        case .plugins: "puzzlepiece.extension"
         case .shortcuts: "command"
         case .about: "info.circle"
         }
@@ -73,8 +76,9 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .general: 525
         case .appearance: 400
         case .pickers: 500
+        case .plugins: 560
         case .shortcuts: 590
-        case .about: 300
+        case .about: 390
         }
     }
 
@@ -92,9 +96,11 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
 @Observable
 public final class FlitSettingsNavigationState {
     public var selectedTab: FlitSettingsTab
+    public var focusedPluginID: String?
 
-    public init(selectedTab: FlitSettingsTab = .general) {
+    public init(selectedTab: FlitSettingsTab = .general, focusedPluginID: String? = nil) {
         self.selectedTab = selectedTab
+        self.focusedPluginID = focusedPluginID
     }
 }
 
@@ -247,6 +253,10 @@ public struct SettingsView: View {
     @Bindable var settings: FlitSettingsStore
     @Bindable var navigationState: FlitSettingsNavigationState
     let useExternalToolbar: Bool
+    let updates: UpdateController?
+    let pluginManager: PluginManager?
+    let pluginRegistryClient: PluginRegistryClient?
+    let pluginSettingsStore: PluginSettingsStore?
     let loadStats: (@Sendable () async -> FlitSettingsStats)?
     let onRebuildIndex: (@Sendable () async -> Int)?
     let onClearUnpinnedClipboard: (@MainActor () -> Void)?
@@ -268,6 +278,10 @@ public struct SettingsView: View {
         settings: FlitSettingsStore,
         navigationState: FlitSettingsNavigationState = FlitSettingsNavigationState(),
         useExternalToolbar: Bool = false,
+        updates: UpdateController? = nil,
+        pluginManager: PluginManager? = nil,
+        pluginRegistryClient: PluginRegistryClient? = nil,
+        pluginSettingsStore: PluginSettingsStore? = nil,
         loadStats: (@Sendable () async -> FlitSettingsStats)? = nil,
         onRebuildIndex: (@Sendable () async -> Int)? = nil,
         onClearUnpinnedClipboard: (@MainActor () -> Void)? = nil,
@@ -276,6 +290,10 @@ public struct SettingsView: View {
         self.settings = settings
         self.navigationState = navigationState
         self.useExternalToolbar = useExternalToolbar
+        self.updates = updates
+        self.pluginManager = pluginManager
+        self.pluginRegistryClient = pluginRegistryClient
+        self.pluginSettingsStore = pluginSettingsStore
         self.loadStats = loadStats
         self.onRebuildIndex = onRebuildIndex
         self.onClearUnpinnedClipboard = onClearUnpinnedClipboard
@@ -322,6 +340,10 @@ public struct SettingsView: View {
                         .tabItem { Label(FlitSettingsTab.pickers.title, systemImage: FlitSettingsTab.pickers.sfSymbol) }
                         .tag(FlitSettingsTab.pickers)
 
+                    pluginsPane
+                        .tabItem { Label(FlitSettingsTab.plugins.title, systemImage: FlitSettingsTab.plugins.sfSymbol) }
+                        .tag(FlitSettingsTab.plugins)
+
                     shortcutsPane
                         .tabItem { Label(FlitSettingsTab.shortcuts.title, systemImage: FlitSettingsTab.shortcuts.sfSymbol) }
                         .tag(FlitSettingsTab.shortcuts)
@@ -364,6 +386,7 @@ public struct SettingsView: View {
         case .general: generalPane
         case .appearance: appearancePane
         case .pickers: pickersPane
+        case .plugins: pluginsPane
         case .shortcuts: shortcutsPane
         case .about: aboutPane
         }
@@ -710,7 +733,18 @@ public struct SettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - Tab 4: Shortcuts
+    // MARK: - Tab 4: Plugins
+
+    private var pluginsPane: some View {
+        PluginsSettingsView(
+            pluginManager: pluginManager,
+            pluginRegistryClient: pluginRegistryClient,
+            pluginSettingsStore: pluginSettingsStore,
+            focusedPluginID: $navigationState.focusedPluginID
+        )
+    }
+
+    // MARK: - Tab 5: Shortcuts
 
     private var shortcutsPane: some View {
         let navRows: [(keys: [String], description: String)] = [
@@ -811,6 +845,37 @@ public struct SettingsView: View {
                             onOpenLauncher()
                         }
                         .controlSize(.small)
+                    }
+                }
+            }
+
+            if let updates {
+                Section("Updates") {
+                    Toggle(
+                        "Automatically check for updates",
+                        isOn: Binding(
+                            get: { updates.automaticallyChecksForUpdates },
+                            set: { updates.automaticallyChecksForUpdates = $0 }
+                        )
+                    )
+                    LabeledContent {
+                        Button("Check for Updates…") {
+                            updates.checkForUpdates()
+                        }
+                        .controlSize(.small)
+                        .disabled(!updates.canCheckForUpdates)
+                    } label: {
+                        if let lastChecked = updates.lastUpdateCheckDate {
+                            SettingLabel(
+                                title: "Manual check",
+                                verbatimSubtitle: "Last checked \(lastChecked.formatted(date: .abbreviated, time: .shortened))"
+                            )
+                        } else {
+                            SettingLabel(
+                                title: "Manual check",
+                                subtitle: updates.isSparkleAvailable ? "Uses Sparkle 2 over HTTPS" : "Available in packaged app builds"
+                            )
+                        }
                     }
                 }
             }

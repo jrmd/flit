@@ -75,6 +75,16 @@ public final class LauncherViewModel {
     public var temperatureUnit: TemperatureUnit = .automatic
     /// Optional override for copying the active weather report summary (tests inject a recorder).
     public var weatherCopyHandler: (@Sendable (String) async -> Void)?
+
+    // MARK: - Plugin Drill-Down & Native UI State
+
+    public private(set) var breadcrumbStack: [PluginBreadcrumbStep] = []
+    public private(set) var activePluginDetail: PluginDetailSpec?
+    public private(set) var activePluginForm: PluginFormSpec?
+    public private(set) var isSecondaryActionsOpen: Bool = false
+    public private(set) var secondaryActions: [PluginSecondaryAction] = []
+    public private(set) var secondaryActionIndex: Int = 0
+
     /// Monotonically incremented whenever the active text field should reclaim focus immediately.
     public private(set) var focusRequestID: UInt64 = 0
 
@@ -82,6 +92,7 @@ public final class LauncherViewModel {
 
     public var onDismiss: (@MainActor () -> Void)?
     public var onRequestHideForPaste: (@MainActor () -> Void)?
+    public var onRequestPluginSetup: (@MainActor (String) -> Void)?
 
     // MARK: - Private Tasks & Caches
 
@@ -184,9 +195,68 @@ public final class LauncherViewModel {
         return visible.first
     }
 
+    /// Current top step in the plugin breadcrumb drill-down stack, if any.
+    public var currentBreadcrumbStep: PluginBreadcrumbStep? {
+        breadcrumbStack.last
+    }
+
+    /// Breadcrumb trail label (e.g. `"Obsidian › Search Notes"`) when drilled down,
+    /// otherwise the locked action title.
+    public var breadcrumbDisplayTitle: String {
+        guard !breadcrumbStack.isEmpty else {
+            return selectedAction?.title ?? ""
+        }
+        var parts: [String] = []
+        if let actionTitle = selectedAction?.title, !actionTitle.isEmpty {
+            parts.append(actionTitle)
+        }
+        for step in breadcrumbStack where !step.title.isEmpty {
+            parts.append(step.title)
+        }
+        return parts.joined(separator: " › ")
+    }
+
+    /// Secondary (`⌘K`) actions available for the open plugin detail view or highlighted plugin target.
+    public var activeTargetSecondaryActions: [PluginSecondaryAction] {
+        if let detail = activePluginDetail {
+            return detail.actions
+        }
+        if case .pluginItem(let payload) = highlightedTarget?.payload {
+            return payload.secondaryActions
+        }
+        return []
+    }
+
+    /// Preview metadata for the currently highlighted plugin target, when available.
+    public var activeTargetPreview: PluginPreviewSpec? {
+        if case .pluginItem(let payload) = highlightedTarget?.payload {
+            return payload.preview
+        }
+        return nil
+    }
+
+    /// True when the active target filter view should render the side-by-side preview split layout.
+    public var activeTargetUsesPreviewSplit: Bool {
+        guard state == .targetFilter, activePluginDetail == nil, activePluginForm == nil else {
+            return false
+        }
+        if activeTargetPreview != nil {
+            return true
+        }
+        return visibleTargetMatches.contains { item in
+            if case .pluginItem(let payload) = item.payload {
+                return payload.preview != nil
+            }
+            return false
+        }
+    }
+
     /// Convenience placeholder for the active right-hand Target pill.
     public var targetPlaceholder: String {
-        selectedAction?.placeholder ?? "Search..."
+        if let stepPlaceholder = currentBreadcrumbStep?.placeholder, !stepPlaceholder.isEmpty {
+            return stepPlaceholder
+        }
+        return selectedAction?.placeholder ?? "Search..."
     }
 
     // MARK: - Panel Lifecycle
@@ -207,6 +277,7 @@ public final class LauncherViewModel {
         selectedIndex = 0
         actionMatches = []
         targetMatches = []
+        resetPluginUIState()
         emojiCategoryFilter = .all
         presentationMode = defaultPresentationMode
         state = .idleAction
@@ -232,8 +303,28 @@ public final class LauncherViewModel {
         targetMatches = []
         lastFeedback = nil
         activeWeatherReport = nil
+        resetPluginUIState()
         emojiCategoryFilter = .all
         state = .idleAction
+    }
+
+    /// Pauses pending debounced transitions when hiding the panel without clearing user state.
+    public func pauseForHide() {
+        cancelActionDebounce()
+    }
+
+    /// Restores focus and refreshes background caches when re-showing a preserved panel state.
+    public func resumeOnShow(previousApp: NSRunningApplication?) {
+        previousFrontmostApp = previousApp
+        if lastFeedback?.shouldDismiss == true {
+            lastFeedback = nil
+        }
+        focusRequestID &+= 1
+
+        Task { [weak self] in
+            await self?.refreshFrecencyCache()
+            await self?.refreshCaffeinateStatus()
+        }
     }
 
     public func refreshFrecencyCache() async {
@@ -249,6 +340,10 @@ public final class LauncherViewModel {
 
     /// Moves selection down. From `.idleAction`, immediately reveals the compact 4-row dropdown.
     public func moveSelectionDown() {
+        if isSecondaryActionsOpen {
+            moveSecondaryActionSelection(by: 1)
+            return
+        }
         switch state {
         case .idleAction:
             cancelActionDebounce()
@@ -264,7 +359,7 @@ public final class LauncherViewModel {
             guard count > 0 else { return }
             selectedIndex = min(selectedIndex + 1, count - 1)
         case .readyToRun:
-            if selectedAction?.requiresTarget == true {
+            if selectedAction?.requiresTarget == true || currentBreadcrumbStep != nil {
                 lastFeedback = nil
                 activeWeatherReport = nil
                 state = .targetFilter
@@ -275,13 +370,17 @@ public final class LauncherViewModel {
 
     /// Moves selection up within the active dropdown list.
     public func moveSelectionUp() {
+        if isSecondaryActionsOpen {
+            moveSecondaryActionSelection(by: -1)
+            return
+        }
         switch state {
         case .idleAction:
             break
         case .actionMatches, .targetFilter:
             selectedIndex = max(0, selectedIndex - 1)
         case .readyToRun:
-            if selectedAction?.requiresTarget == true {
+            if selectedAction?.requiresTarget == true || currentBreadcrumbStep != nil {
                 lastFeedback = nil
                 activeWeatherReport = nil
                 state = .targetFilter
@@ -292,6 +391,10 @@ public final class LauncherViewModel {
 
     /// Moves selection by an arbitrary delta (useful for multi-column Emoji grid arrow navigation).
     public func moveSelection(by delta: Int) {
+        if isSecondaryActionsOpen {
+            moveSecondaryActionSelection(by: delta)
+            return
+        }
         let count: Int
         switch state {
         case .actionMatches:
@@ -309,8 +412,11 @@ public final class LauncherViewModel {
     }
 
     /// Handles `Tab`: locks selected action into the Target pill (or readies standalone action),
-    /// or locks the highlighted target into `.readyToRun`.
+    /// pushes a plugin breadcrumb step / opens a plugin form, or locks the highlighted target into `.readyToRun`.
     public func handleTab() {
+        if isSecondaryActionsOpen || activePluginForm != nil || activePluginDetail != nil {
+            return
+        }
         switch state {
         case .idleAction, .actionMatches:
             cancelActionDebounce()
@@ -321,6 +427,16 @@ public final class LauncherViewModel {
             lockAction(match.action)
         case .targetFilter:
             guard let target = highlightedTarget else { return }
+            if case .pluginItem(let payload) = target.payload {
+                if let step = makeBreadcrumbStep(from: payload, target: target) {
+                    pushBreadcrumbStep(step)
+                    return
+                }
+                if let form = payload.form {
+                    openPluginForm(form, target: target)
+                    return
+                }
+            }
             lockTarget(target)
         case .readyToRun:
             break
@@ -328,16 +444,24 @@ public final class LauncherViewModel {
     }
 
     /// Handles `Backspace` when the Target query is empty (or in `.readyToRun`):
-    /// - In `.targetFilter` with empty target query: unlocks back to Action editing.
-    /// - In `.readyToRun` with a target-requiring action: steps back to `.targetFilter` keeping `targetQuery` editable.
+    /// - Closes the secondary actions popover if open.
+    /// - In `.targetFilter` with empty target query: pops a breadcrumb step if stacked, otherwise unlocks back to Action editing.
+    /// - In `.readyToRun` with a target-requiring action (or active breadcrumb step): steps back to `.targetFilter` keeping `targetQuery` editable.
     /// - In `.readyToRun` with a standalone action: unlocks back to Action editing.
     public func handleBackspaceOnEmptyTarget() {
+        if isSecondaryActionsOpen {
+            closeSecondaryActions()
+            return
+        }
         switch state {
         case .targetFilter:
             guard targetQuery.isEmpty else { return }
+            if popBreadcrumbStep() {
+                return
+            }
             unlockTargetToAction()
         case .readyToRun:
-            if let action = selectedAction, action.requiresTarget {
+            if let action = selectedAction, (action.requiresTarget || currentBreadcrumbStep != nil) {
                 lastFeedback = nil
                 activeWeatherReport = nil
                 selectedTarget = nil
@@ -406,9 +530,188 @@ public final class LauncherViewModel {
         return feedback
     }
 
-    /// Handles `Return`: locks a target-requiring action if still in stage 1, otherwise executes.
+    // MARK: - Plugin Breadcrumb & Secondary Action Commands
+
+    /// Pushes a plugin drill-down step onto `breadcrumbStack` and reloads targets for the new step.
+    public func pushBreadcrumbStep(_ step: PluginBreadcrumbStep) {
+        cancelTargetLoad()
+        breadcrumbStack.append(step)
+        isUpdatingProgrammatically = true
+        targetQuery = ""
+        isUpdatingProgrammatically = false
+        selectedIndex = 0
+        selectedTarget = nil
+        targetMatches = []
+        lastFeedback = nil
+        activeWeatherReport = nil
+        activePluginDetail = nil
+        activePluginForm = nil
+        closeSecondaryActions()
+        state = .targetFilter
+        focusRequestID &+= 1
+        scheduleTargetReload(query: "")
+    }
+
+    /// Pops the top plugin breadcrumb step, returning `true` when a step was popped.
+    @discardableResult
+    public func popBreadcrumbStep() -> Bool {
+        guard !breadcrumbStack.isEmpty else { return false }
+        cancelTargetLoad()
+        breadcrumbStack.removeLast()
+        isUpdatingProgrammatically = true
+        targetQuery = ""
+        isUpdatingProgrammatically = false
+        selectedIndex = 0
+        selectedTarget = nil
+        targetMatches = []
+        lastFeedback = nil
+        activeWeatherReport = nil
+        activePluginDetail = nil
+        activePluginForm = nil
+        closeSecondaryActions()
+        state = .targetFilter
+        focusRequestID &+= 1
+        scheduleTargetReload(query: "")
+        return true
+    }
+
+    /// Toggles the `⌘K` secondary actions popover populated from `activeTargetSecondaryActions`.
+    public func toggleSecondaryActions() {
+        if isSecondaryActionsOpen {
+            closeSecondaryActions()
+            return
+        }
+        let actions = activeTargetSecondaryActions
+        guard !actions.isEmpty else { return }
+        secondaryActions = actions
+        secondaryActionIndex = 0
+        isSecondaryActionsOpen = true
+    }
+
+    /// Moves selection inside the open secondary actions popover.
+    public func moveSecondaryActionSelection(by delta: Int) {
+        guard isSecondaryActionsOpen, !secondaryActions.isEmpty else { return }
+        secondaryActionIndex = min(max(0, secondaryActionIndex + delta), secondaryActions.count - 1)
+    }
+
+    /// Executes the currently highlighted secondary action and closes the popover.
+    @discardableResult
+    public func executeSelectedSecondaryAction() async -> ExecutionFeedback? {
+        guard isSecondaryActionsOpen, secondaryActions.indices.contains(secondaryActionIndex) else {
+            return nil
+        }
+        let secondary = secondaryActions[secondaryActionIndex]
+        closeSecondaryActions()
+        return await executeSecondaryAction(secondary)
+    }
+
+    /// Executes an explicit secondary action against the active plugin target or detail view.
+    @discardableResult
+    public func executeSecondaryAction(_ secondary: PluginSecondaryAction) async -> ExecutionFeedback? {
+        guard !isExecuting, let action = selectedAction else { return nil }
+        closeSecondaryActions()
+        guard let target = selectedTarget ?? highlightedTarget ?? makeDetailFallbackTarget(action: action) else {
+            return nil
+        }
+
+        isExecuting = true
+        defer { isExecuting = false }
+        lastFeedback = nil
+
+        do {
+            let feedback = try await registry.executeSecondaryAction(secondary, action: action, target: target)
+            if feedback.kind != .error && feedback.requiresPluginSetupID == nil {
+                await frecency.record(key: FrecencyStore.actionKey(action.id), at: .now)
+                await refreshFrecencyCache()
+            }
+            return applyExecutionFeedback(feedback, target: target)
+        } catch {
+            let feedback = ExecutionFeedback.error(error.localizedDescription, shouldDismiss: false)
+            lastFeedback = feedback
+            return feedback
+        }
+    }
+
+    /// Submits the currently active plugin form to the owning provider.
+    @discardableResult
+    public func submitPluginForm(values: [String: String]) async -> ExecutionFeedback? {
+        guard !isExecuting, let action = selectedAction, let form = activePluginForm else {
+            return nil
+        }
+
+        let target = selectedTarget
+        let pluginID: String = {
+            if let currentID = currentBreadcrumbStep?.pluginID, !currentID.isEmpty {
+                return currentID
+            }
+            if case .pluginItem(let payload) = target?.payload, !payload.pluginID.isEmpty {
+                return payload.pluginID
+            }
+            return action.providerID
+        }()
+
+        let submitStep: PluginBreadcrumbStep? = form.submitStepID.isEmpty
+            ? currentBreadcrumbStep
+            : PluginBreadcrumbStep(
+                pluginID: pluginID,
+                actionID: action.id,
+                stepID: form.submitStepID,
+                title: form.title,
+                placeholder: currentBreadcrumbStep?.placeholder ?? action.placeholder,
+                icon: action.icon
+            )
+
+        isExecuting = true
+        defer { isExecuting = false }
+        lastFeedback = nil
+
+        do {
+            let feedback = try await registry.execute(
+                action: action,
+                step: submitStep,
+                target: target,
+                formValues: values
+            )
+            if feedback.kind != .error && feedback.requiresPluginSetupID == nil {
+                if feedback.pluginForm == nil {
+                    activePluginForm = nil
+                }
+                await frecency.record(key: FrecencyStore.actionKey(action.id), at: .now)
+                if let target {
+                    await frecency.record(key: FrecencyStore.targetKey(actionID: action.id, targetID: target.id), at: .now)
+                }
+                await refreshFrecencyCache()
+            }
+            return applyExecutionFeedback(feedback, target: target)
+        } catch {
+            let feedback = ExecutionFeedback.error(error.localizedDescription, shouldDismiss: false)
+            lastFeedback = feedback
+            return feedback
+        }
+    }
+
+    /// Handles `Return`: executes secondary action, plugin detail primary action, drills down or opens
+    /// a plugin form, locks a target-requiring action if still in stage 1, or executes.
     @discardableResult
     public func handleReturn() async -> ExecutionFeedback? {
+        if isSecondaryActionsOpen {
+            return await executeSelectedSecondaryAction()
+        }
+
+        if let detail = activePluginDetail {
+            if let primary = detail.actions.first {
+                return await executeSecondaryAction(primary)
+            }
+            activePluginDetail = nil
+            lastFeedback = nil
+            focusRequestID &+= 1
+            return nil
+        }
+
+        if activePluginForm != nil {
+            return nil
+        }
+
         if activeWeatherReport != nil {
             return await copyActiveWeatherSummary()
         }
@@ -436,23 +739,55 @@ public final class LauncherViewModel {
 
         case .targetFilter:
             guard let action = selectedAction else { return nil }
-            if action.requiresTarget {
+            if action.requiresTarget || currentBreadcrumbStep != nil {
                 guard let target = highlightedTarget else { return nil }
+                if case .pluginItem(let payload) = target.payload {
+                    if let step = makeBreadcrumbStep(from: payload, target: target) {
+                        pushBreadcrumbStep(step)
+                        return nil
+                    }
+                    if let form = payload.form {
+                        openPluginForm(form, target: target)
+                        return nil
+                    }
+                }
                 return await executeAction(action, target: target)
             }
             return await executeAction(action, target: nil)
 
         case .readyToRun:
             guard let action = selectedAction else { return nil }
-            return await executeAction(action, target: action.requiresTarget ? selectedTarget : nil)
+            return await executeAction(action, target: (action.requiresTarget || currentBreadcrumbStep != nil) ? selectedTarget : nil)
         }
     }
 
     /// Handles `Escape`:
-    /// 1. Collapses dropdown first (`.actionMatches` -> `.idleAction`)
-    /// 2. Unlocks target back to Action editing (`.targetFilter` / `.readyToRun` -> `.idleAction`)
-    /// 3. Dismisses panel (`.idleAction` -> `onDismiss?()`)
+    /// 1. Closes secondary actions popover
+    /// 2. Dismisses active plugin form
+    /// 3. Dismisses active plugin detail view
+    /// 4. Dismisses active weather report card
+    /// 5. Pops plugin breadcrumb step
+    /// 6. Collapses dropdown (`.actionMatches` -> `.idleAction`), unlocks target (`.targetFilter`/`.readyToRun` -> `.idleAction`), or dismisses panel (`.idleAction`).
     public func handleEscape() {
+        if isSecondaryActionsOpen {
+            closeSecondaryActions()
+            return
+        }
+
+        if activePluginForm != nil {
+            activePluginForm = nil
+            lastFeedback = nil
+            focusRequestID &+= 1
+            return
+        }
+
+        if activePluginDetail != nil {
+            activePluginDetail = nil
+            lastFeedback = nil
+            focusRequestID &+= 1
+            return
+        }
+
         if activeWeatherReport != nil {
             lastFeedback = nil
             activeWeatherReport = nil
@@ -460,6 +795,10 @@ public final class LauncherViewModel {
             state = .targetFilter
             focusRequestID &+= 1
             scheduleTargetReload(query: targetQuery)
+            return
+        }
+
+        if popBreadcrumbStep() {
             return
         }
 
@@ -486,6 +825,7 @@ public final class LauncherViewModel {
     public func lockAction(_ action: FlitAction) {
         cancelActionDebounce()
         lastFeedback = nil
+        resetPluginUIState()
         selectedAction = action
         selectedTarget = nil
         selectedIndex = 0
@@ -524,6 +864,16 @@ public final class LauncherViewModel {
             selectedIndex = idx
         }
         if executeImmediately, let action = selectedAction {
+            if case .pluginItem(let payload) = target.payload {
+                if let step = makeBreadcrumbStep(from: payload, target: target) {
+                    pushBreadcrumbStep(step)
+                    return
+                }
+                if let form = payload.form {
+                    openPluginForm(form, target: target)
+                    return
+                }
+            }
             Task { [weak self] in
                 await self?.executeAction(action, target: target)
             }
@@ -541,6 +891,7 @@ public final class LauncherViewModel {
         selectedIndex = 0
         lastFeedback = nil
         activeWeatherReport = nil
+        resetPluginUIState()
         emojiCategoryFilter = .all
         presentationMode = defaultPresentationMode
         state = .idleAction
@@ -562,7 +913,7 @@ public final class LauncherViewModel {
 
     /// Awaitable target reload for deterministic testing and immediate refresh needs.
     public func reloadTargetsNow() async {
-        guard let action = selectedAction, action.requiresTarget else {
+        guard let action = selectedAction, (action.requiresTarget || currentBreadcrumbStep != nil) else {
             targetMatches = []
             isLoadingTargets = false
             return
@@ -570,8 +921,9 @@ public final class LauncherViewModel {
         targetQueryGeneration &+= 1
         let generation = targetQueryGeneration
         let query = targetQuery
+        let step = currentBreadcrumbStep
 
-        if let syncItems = registry.targetsSync(for: action, query: query) {
+        if step == nil, let syncItems = registry.targetsSync(for: action, query: query) {
             targetMatches = rankTargets(syncItems, actionID: action.id, query: query)
             isLoadingTargets = false
             clampSelectedTargetIndex()
@@ -580,7 +932,12 @@ public final class LauncherViewModel {
 
         isLoadingTargets = true
 
-        let items = await registry.targets(for: action, query: query)
+        let items: [TargetItem]
+        if let step {
+            items = await registry.targets(for: action, step: step, query: query)
+        } else {
+            items = await registry.targets(for: action, query: query)
+        }
         guard generation == targetQueryGeneration, !Task.isCancelled else { return }
 
         targetMatches = rankTargets(items, actionID: action.id, query: query)
@@ -596,30 +953,39 @@ public final class LauncherViewModel {
         isExecuting = true
         defer { isExecuting = false }
         lastFeedback = nil
+        let step = currentBreadcrumbStep
 
         do {
-            let feedback = try await executor.execute(
-                action: action,
-                target: target,
-                previousFrontmostApp: previousFrontmostApp,
-                onRequestHideForPaste: onRequestHideForPaste
-            )
-            if let report = feedback.weatherReport {
-                lastFeedback = nil
-                activeWeatherReport = report
-                selectedTarget = target
-                state = .readyToRun
-                return feedback
+            let feedback: ExecutionFeedback
+            if let step {
+                feedback = try await registry.execute(
+                    action: action,
+                    step: step,
+                    target: target,
+                    formValues: nil
+                )
+                if feedback.kind != .error && feedback.requiresPluginSetupID == nil {
+                    await frecency.record(key: FrecencyStore.actionKey(action.id), at: .now)
+                    if let target {
+                        await frecency.record(key: FrecencyStore.targetKey(actionID: action.id, targetID: target.id), at: .now)
+                    }
+                }
+            } else {
+                feedback = try await executor.execute(
+                    action: action,
+                    target: target,
+                    previousFrontmostApp: previousFrontmostApp,
+                    onRequestHideForPaste: onRequestHideForPaste
+                )
             }
-            lastFeedback = feedback
-            await refreshFrecencyCache()
-            if action.kind == .caffeinate {
-                await refreshCaffeinateStatus()
+
+            if feedback.weatherReport == nil {
+                await refreshFrecencyCache()
+                if action.kind == .caffeinate {
+                    await refreshCaffeinateStatus()
+                }
             }
-            if feedback.shouldDismiss {
-                onDismiss?()
-            }
-            return feedback
+            return applyExecutionFeedback(feedback, target: target)
         } catch {
             let feedback = ExecutionFeedback.error(error.localizedDescription, shouldDismiss: false)
             lastFeedback = feedback
@@ -666,9 +1032,10 @@ public final class LauncherViewModel {
     }
 
     private func handleTargetQueryChanged() {
-        guard let action = selectedAction, action.requiresTarget else { return }
+        guard let action = selectedAction, (action.requiresTarget || currentBreadcrumbStep != nil) else { return }
         lastFeedback = nil
         activeWeatherReport = nil
+        closeSecondaryActions()
         if state == .readyToRun {
             selectedTarget = nil
             state = .targetFilter
@@ -679,12 +1046,13 @@ public final class LauncherViewModel {
 
     private func scheduleTargetReload(query: String) {
         cancelTargetLoad()
-        guard let action = selectedAction, action.requiresTarget else { return }
+        guard let action = selectedAction, (action.requiresTarget || currentBreadcrumbStep != nil) else { return }
         targetQueryGeneration &+= 1
         let generation = targetQueryGeneration
+        let step = currentBreadcrumbStep
 
         // Synchronous fast path eliminates 1-frame stale results when providers have cached snapshots.
-        if let syncItems = registry.targetsSync(for: action, query: query) {
+        if step == nil, let syncItems = registry.targetsSync(for: action, query: query) {
             targetMatches = rankTargets(syncItems, actionID: action.id, query: query)
             isLoadingTargets = false
             selectedIndex = 0
@@ -695,12 +1063,109 @@ public final class LauncherViewModel {
 
         targetLoadTask = Task { [weak self] in
             guard let self else { return }
-            let items = await self.registry.targets(for: action, query: query)
+            let items: [TargetItem]
+            if let step {
+                items = await self.registry.targets(for: action, step: step, query: query)
+            } else {
+                items = await self.registry.targets(for: action, query: query)
+            }
             guard !Task.isCancelled, self.targetQueryGeneration == generation else { return }
             self.targetMatches = self.rankTargets(items, actionID: action.id, query: query)
             self.isLoadingTargets = false
             self.selectedIndex = 0
         }
+    }
+
+    // MARK: - Plugin Helpers
+
+    private func resetPluginUIState() {
+        breadcrumbStack = []
+        activePluginDetail = nil
+        activePluginForm = nil
+        closeSecondaryActions()
+    }
+
+    private func closeSecondaryActions() {
+        isSecondaryActionsOpen = false
+        secondaryActions = []
+        secondaryActionIndex = 0
+    }
+
+    private func openPluginForm(_ form: PluginFormSpec, target: TargetItem?) {
+        selectedTarget = target
+        activePluginForm = form
+        activePluginDetail = nil
+        lastFeedback = nil
+        closeSecondaryActions()
+    }
+
+    private func makeBreadcrumbStep(from payload: PluginItemPayload, target: TargetItem) -> PluginBreadcrumbStep? {
+        guard let stepID = payload.pushesStepID, !stepID.isEmpty else { return nil }
+        return PluginBreadcrumbStep(
+            pluginID: payload.pluginID,
+            actionID: selectedAction?.id ?? payload.pluginID,
+            stepID: stepID,
+            title: payload.pushTitle ?? target.title,
+            placeholder: payload.pushPlaceholder ?? "Search...",
+            icon: target.icon
+        )
+    }
+
+    private func makeDetailFallbackTarget(action: FlitAction) -> TargetItem? {
+        guard let detail = activePluginDetail else { return nil }
+        let pluginID = currentBreadcrumbStep?.pluginID ?? action.providerID
+        let stepID = currentBreadcrumbStep?.stepID ?? ""
+        return TargetItem(
+            id: "\(action.id):detail",
+            title: detail.title,
+            subtitle: detail.subtitle,
+            icon: detail.icon ?? action.icon,
+            payload: .pluginItem(PluginItemPayload(pluginID: pluginID, stepID: stepID, itemID: ""))
+        )
+    }
+
+    private func applyExecutionFeedback(_ feedback: ExecutionFeedback, target: TargetItem?) -> ExecutionFeedback {
+        if let pluginID = feedback.requiresPluginSetupID {
+            lastFeedback = feedback
+            onRequestPluginSetup?(pluginID)
+            return feedback
+        }
+        if let report = feedback.weatherReport {
+            lastFeedback = nil
+            activeWeatherReport = report
+            selectedTarget = target
+            state = .readyToRun
+            return feedback
+        }
+        if let step = feedback.pluginPushStep {
+            pushBreadcrumbStep(step)
+            if !feedback.message.isEmpty {
+                lastFeedback = feedback
+            }
+            return feedback
+        }
+        if let form = feedback.pluginForm {
+            openPluginForm(form, target: target)
+            if !feedback.message.isEmpty {
+                lastFeedback = feedback
+            }
+            return feedback
+        }
+        if let detail = feedback.pluginDetail {
+            activePluginDetail = detail
+            activePluginForm = nil
+            selectedTarget = target
+            closeSecondaryActions()
+            if !feedback.message.isEmpty {
+                lastFeedback = feedback
+            }
+            return feedback
+        }
+        lastFeedback = feedback
+        if feedback.shouldDismiss {
+            onDismiss?()
+        }
+        return feedback
     }
 
     private func rankTargets(_ items: [TargetItem], actionID: String, query: String) -> [TargetItem] {

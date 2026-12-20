@@ -8,6 +8,7 @@ import SwiftUI
 public final class LauncherPanel: NSPanel {
     public private(set) var previousFrontmostApp: NSRunningApplication?
     public var onDismissRequested: (() -> Void)?
+    public var onCancelRequested: (() -> Void)?
     public var onKeyDown: ((NSEvent) -> Bool)?
 
     nonisolated(unsafe) private var globalClickMonitor: Any?
@@ -63,7 +64,11 @@ public final class LauncherPanel: NSPanel {
     public override var canBecomeMain: Bool { false }
 
     public override func cancelOperation(_ sender: Any?) {
-        onDismissRequested?()
+        if let onCancelRequested {
+            onCancelRequested()
+        } else {
+            onDismissRequested?()
+        }
     }
 
     public func setRootView<Content: View>(_ view: Content) {
@@ -86,6 +91,7 @@ public final class LauncherPanel: NSPanel {
     /// Shows the panel centered on the screen containing the mouse pointer, capturing
     /// the currently active application before Flit takes key focus.
     public func showCapturingFrontmostApp(
+        preferredFocusIdentifier: NSUserInterfaceItemIdentifier? = FlitTextField.actionFieldIdentifier,
         onWillShow: ((NSRunningApplication?) -> Void)? = nil
     ) {
         let frontmost = NSWorkspace.shared.frontmostApplication
@@ -102,12 +108,14 @@ public final class LauncherPanel: NSPanel {
         alphaValue = 1.0
         makeKeyAndOrderFront(nil)
         orderFrontRegardless()
-        focusActiveTextField(preferring: FlitTextField.actionFieldIdentifier)
+        if let id = preferredFocusIdentifier {
+            focusActiveTextField(preferring: id)
 
-        // Ensure first responder sticks after SwiftUI layout commits on repeated toggles.
-        Task { @MainActor [weak self] in
-            guard let self, self.isVisible else { return }
-            self.focusActiveTextField(preferring: FlitTextField.actionFieldIdentifier)
+            // Ensure first responder sticks after SwiftUI layout commits on repeated toggles.
+            Task { @MainActor [weak self] in
+                guard let self, self.isVisible else { return }
+                self.focusActiveTextField(preferring: id)
+            }
         }
     }
 
@@ -149,6 +157,13 @@ public final class LauncherPanel: NSPanel {
     public func hidePanel() {
         removeEventMonitors()
         orderOut(nil)
+    }
+
+    public func resetContentSizeToIdle() {
+        contentAreaSize = CGSize(
+            width: FlitMetrics.actionCapsuleWidth,
+            height: FlitMetrics.capsuleHeight
+        )
     }
 
     public func updateContentSize(_ newSize: CGSize, animated: Bool = false) {
@@ -289,10 +304,12 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
         guard let contentSize = contentAreaSizeProvider?() else { return false }
         let localPoint = convert(windowPoint, from: nil)
         let contentX = (bounds.width - contentSize.width) * 0.5
-        let topY = bounds.maxY - FlitMetrics.panelShadowMarginTop
+        let contentY = isFlipped
+            ? FlitMetrics.panelShadowMarginTop
+            : bounds.maxY - FlitMetrics.panelShadowMarginTop - contentSize.height
         let contentRect = NSRect(
             x: contentX,
-            y: topY - contentSize.height,
+            y: contentY,
             width: contentSize.width,
             height: contentSize.height
         )

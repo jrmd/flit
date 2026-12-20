@@ -276,6 +276,12 @@ public final class ActionRegistry: Sendable {
         return await provider.targets(for: action, query: query)
     }
 
+    /// Loads candidate targets for a breadcrumb drill-down step from the provider owning `action`.
+    public func targets(for action: FlitAction, step: PluginBreadcrumbStep?, query: String) async -> [TargetItem] {
+        guard let provider = provider(for: action) else { return [] }
+        return await provider.targets(for: action, step: step, query: query)
+    }
+
     /// Dispatches execution directly to the provider owning `action`.
     public func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {
         guard let provider = provider(for: action) else {
@@ -285,5 +291,33 @@ public final class ActionRegistry: Sendable {
             throw FlitActionError.missingTarget(actionTitle: action.title)
         }
         return try await provider.execute(action: action, target: target)
+    }
+
+    /// Dispatches execution with optional breadcrumb step and plugin form values.
+    public func execute(
+        action: FlitAction,
+        step: PluginBreadcrumbStep?,
+        target: TargetItem?,
+        formValues: [String: String]?
+    ) async throws -> ExecutionFeedback {
+        guard let provider = provider(for: action) else {
+            throw FlitActionError.providerNotFound(providerID: action.providerID)
+        }
+        if action.requiresTarget && target == nil && step == nil && formValues == nil {
+            throw FlitActionError.missingTarget(actionTitle: action.title)
+        }
+        return try await provider.execute(action: action, step: step, target: target, formValues: formValues)
+    }
+
+    /// Dispatches execution of a secondary action (`⌘K`) to the provider owning `action`.
+    public func executeSecondaryAction(
+        _ secondary: PluginSecondaryAction,
+        action: FlitAction,
+        target: TargetItem
+    ) async throws -> ExecutionFeedback {
+        guard let provider = provider(for: action) else {
+            throw FlitActionError.providerNotFound(providerID: action.providerID)
+        }
+        return try await provider.executeSecondaryAction(secondary, action: action, target: target)
     }
 }

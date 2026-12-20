@@ -524,4 +524,45 @@ struct LauncherStateMachineTests {
         let score = await frecency.score(for: FrecencyStore.targetKey(actionID: "emoji", targetID: "em-rocket"), at: .now)
         #expect(score > 0)
     }
+
+    @Test("pauseForHide cancels pending action debounce and resumeOnShow preserves targetFilter state")
+    @MainActor
+    func pauseForHideAndResumeOnShow() async throws {
+        let provider = RecordingProvider()
+        let registry = ActionRegistry(providers: [provider])
+        let (frecency, tempDir) = makeTempFrecencyStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let vm = LauncherViewModel(
+            registry: registry,
+            frecency: frecency,
+            actionMatchDelayNanoseconds: 40_000_000
+        )
+
+        // Pending debounce timer should be cancelled by pauseForHide so state stays .idleAction.
+        vm.actionQuery = "op"
+        #expect(vm.state == .idleAction)
+        vm.pauseForHide()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(vm.state == .idleAction)
+
+        // Preserved targetFilter state survives pauseForHide + resumeOnShow intact.
+        vm.lockAction(RecordingProvider.openAction)
+        await vm.reloadTargetsNow()
+        vm.targetQuery = "a"
+        await vm.reloadTargetsNow()
+        vm.moveSelectionDown()
+        let preservedIndex = vm.selectedIndex
+        let focusBefore = vm.focusRequestID
+
+        vm.pauseForHide()
+        vm.resumeOnShow(previousApp: nil)
+
+        #expect(vm.state == .targetFilter)
+        #expect(vm.actionQuery == "Open")
+        #expect(vm.targetQuery == "a")
+        #expect(vm.selectedAction?.id == "open")
+        #expect(vm.selectedIndex == preservedIndex)
+        #expect(vm.focusRequestID > focusBefore)
+    }
 }

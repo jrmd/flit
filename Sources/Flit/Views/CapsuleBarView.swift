@@ -418,19 +418,29 @@ public struct CapsuleBarView: View {
     // MARK: - Locked Left Action Pill (Dual Mode)
 
     private func lockedActionPill(action: FlitAction, palette: FlitPalette) -> some View {
-        Button {
-            viewModel.unlockTargetToAction()
+        let hasBreadcrumb = !viewModel.breadcrumbStack.isEmpty
+        let pillIcon = viewModel.currentBreadcrumbStep?.icon ?? action.icon
+        let pillTitle = hasBreadcrumb ? viewModel.breadcrumbDisplayTitle : action.title
+
+        return Button {
+            if hasBreadcrumb {
+                _ = viewModel.popBreadcrumbStep()
+            } else {
+                viewModel.unlockTargetToAction()
+            }
         } label: {
             HStack(spacing: FlitMetrics.gapSM) {
                 FlitIconView(
-                    spec: action.icon,
+                    spec: pillIcon,
                     size: FlitMetrics.iconMedium,
                     tint: palette.inkSecondary
                 )
-                Text(action.title)
+                Text(pillTitle)
                     .font(FlitTypography.lockedPillLabel)
                     .foregroundStyle(palette.inkSecondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: hasBreadcrumb ? 200 : nil, alignment: .leading)
             }
             .padding(.horizontal, FlitMetrics.pillLockedPaddingHorizontal)
             .frame(height: FlitMetrics.pillHeight)
@@ -444,7 +454,7 @@ public struct CapsuleBarView: View {
             }
         }
         .buttonStyle(.plain)
-        .help("Click or press Escape to change action")
+        .help(hasBreadcrumb ? "Click or press Escape to go back" : "Click or press Escape to change action")
     }
 
     // MARK: - Right Target Pill (Active Filtering or Ready-to-Run)
@@ -484,6 +494,10 @@ public struct CapsuleBarView: View {
             }
 
             Spacer(minLength: FlitMetrics.gapSM)
+
+            if !viewModel.activeTargetSecondaryActions.isEmpty && viewModel.state == .targetFilter {
+                secondaryActionsHintBadge(palette: palette)
+            }
 
             returnBadge(isReady: isReady, palette: palette)
         }
@@ -527,6 +541,28 @@ public struct CapsuleBarView: View {
         .help("Lock action (Tab)")
     }
 
+    private func secondaryActionsHintBadge(palette: FlitPalette) -> some View {
+        Button {
+            viewModel.toggleSecondaryActions()
+        } label: {
+            Text("⌘K")
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(viewModel.isSecondaryActionsOpen ? palette.inkPrimary : palette.inkSecondary)
+                .padding(.horizontal, 6)
+                .frame(height: FlitMetrics.tabBadgeHeight)
+                .background {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(viewModel.isSecondaryActionsOpen ? palette.badgeReadyBg : palette.badgeBg)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(viewModel.isSecondaryActionsOpen ? palette.badgeReadyBorder : palette.badgeBorder, lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
+        .help("Actions (⌘K)")
+    }
+
     private func returnBadge(isReady: Bool, palette: FlitPalette) -> some View {
         Button {
             Task {
@@ -547,7 +583,7 @@ public struct CapsuleBarView: View {
                 }
         }
         .buttonStyle(.plain)
-        .help("Run (Return)")
+        .help(viewModel.activeWeatherReport != nil ? "Copy weather summary (Return)" : "Run (Return)")
     }
 }
 

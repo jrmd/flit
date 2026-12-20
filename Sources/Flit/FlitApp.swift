@@ -13,6 +13,7 @@ struct FlitApp: App {
         MenuBarExtra {
             FlitMenuBarContent(
                 controller: appDelegate.controller,
+                updates: appDelegate.updates,
                 settings: settings
             )
         } label: {
@@ -21,7 +22,13 @@ struct FlitApp: App {
         .menuBarExtraStyle(.menu)
 
         Settings {
-            SettingsView(settings: settings)
+            SettingsView(
+                settings: settings,
+                updates: appDelegate.updates,
+                pluginManager: appDelegate.controller.pluginManager,
+                pluginRegistryClient: appDelegate.controller.pluginRegistryClient,
+                pluginSettingsStore: appDelegate.controller.pluginSettingsStore
+            )
         }
     }
 }
@@ -38,9 +45,11 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
 
     private var window: NSWindow?
     private var controllerRef: FlitLauncherController?
+    private var updatesRef: UpdateController?
 
-    func configure(controller: FlitLauncherController) {
+    func configure(controller: FlitLauncherController, updates: UpdateController) {
         self.controllerRef = controller
+        self.updatesRef = updates
     }
 
     func updateAppearance(_ preference: AppearancePreference) {
@@ -63,10 +72,15 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
         resizeWindow(window, toContentHeight: tab.preferredContentHeight, animated: animated)
     }
 
-    func show(settings: FlitSettingsStore = .shared, tab: FlitSettingsTab? = nil) {
+    func show(
+        settings: FlitSettingsStore = .shared,
+        tab: FlitSettingsTab? = nil,
+        focusedPluginID: String? = nil
+    ) {
         if let tab {
             navigationState.selectedTab = tab
         }
+        navigationState.focusedPluginID = focusedPluginID
 
         if let existing = window {
             updateAppearance(settings.appearancePreference)
@@ -122,6 +136,10 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
             settings: settings,
             navigationState: navigationState,
             useExternalToolbar: true,
+            updates: updatesRef,
+            pluginManager: controllerRef?.pluginManager,
+            pluginRegistryClient: controllerRef?.pluginRegistryClient,
+            pluginSettingsStore: controllerRef?.pluginSettingsStore,
             loadStats: loadStats,
             onRebuildIndex: onRebuildIndex,
             onClearUnpinnedClipboard: onClearUnpinnedClipboard,
@@ -287,6 +305,7 @@ private struct FlitMenuBarLabel: View {
 
 private struct FlitMenuBarContent: View {
     let controller: FlitLauncherController
+    let updates: UpdateController
     @Bindable var settings: FlitSettingsStore
 
     var body: some View {
@@ -305,6 +324,12 @@ private struct FlitMenuBarContent: View {
 
         Divider()
 
+        Button("Check for Updates…") {
+            controller.hidePanel()
+            updates.checkForUpdates()
+        }
+        .disabled(!updates.canCheckForUpdates)
+
         Button("Settings…") {
             controller.hidePanel()
             SettingsWindowController.shared.show(settings: settings)
@@ -318,19 +343,116 @@ private struct FlitMenuBarContent: View {
     }
 }
 
-/// AppKit delegate owning global hotkey setup and the floating `LauncherPanel`.
+/// AppKit delegate owning global hotkey setup, updater, and the floating `LauncherPanel`.
 @MainActor
 final class FlitAppDelegate: NSObject, NSApplicationDelegate {
     let controller = FlitLauncherController()
+    let updates = UpdateController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        SettingsWindowController.shared.configure(controller: controller, updates: updates)
         controller.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         controller.stop()
         HotkeyManager.shared.unregister()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let pluginID = PluginRegistryClient.parseInstallDeepLink(url) else {
+                continue
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.handlePluginInstallDeepLink(pluginID: pluginID)
+            }
+        }
+    }
+
+    private func handlePluginInstallDeepLink(pluginID: String) async {
+        controller.hidePanel()
+
+        let registryClient = controller.pluginRegistryClient
+        let pluginManager = controller.pluginManager
+
+        let index: PluginRegistryIndex
+        do {
+            index = try await registryClient.fetchIndex(forceRefresh: true)
+        } catch {
+            showAlert(
+                title: "Unable to Fetch Plugin Registry",
+                message: "Could not load metadata for \"\(pluginID)\": \(error.localizedDescription)",
+                style: .warning
+            )
+            return
+        }
+
+        guard let entry = index.plugins.first(where: { $0.id == pluginID }) else {
+            showAlert(
+                title: "Plugin Not Found",
+                message: "No plugin with ID \"\(pluginID)\" was found in the Flit plugin registry.",
+                style: .warning
+            )
+            return
+        }
+
+        let permissionLines: String
+        if entry.permissions.isEmpty {
+            permissionLines = "• None (no special permissions required)"
+        } else {
+            permissionLines = entry.permissions.map { raw in
+                let label = PluginPermission.parse(raw)?.displayLabel ?? raw
+                return "• \(label)"
+            }.joined(separator: "\n")
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Install \"\(entry.name)\"?"
+        alert.informativeText = """
+        \(entry.description)
+
+        Version: \(entry.version) · Author: \(entry.author)
+
+        Permissions:
+        \(permissionLines)
+        """
+        alert.addButton(withTitle: "Install")
+        alert.addButton(withTitle: "Cancel")
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return
+        }
+
+        let baseURL = index.baseURL.flatMap(URL.init(string:))
+        do {
+            let installed = try await registryClient.install(entry: entry, baseURL: baseURL, into: pluginManager)
+            SettingsWindowController.shared.show(
+                settings: FlitSettingsStore.shared,
+                tab: .plugins,
+                focusedPluginID: installed.id
+            )
+        } catch {
+            showAlert(
+                title: "Plugin Installation Failed",
+                message: "Could not install \"\(entry.name)\": \(error.localizedDescription)",
+                style: .critical
+            )
+        }
+    }
+
+    private func showAlert(title: String, message: String, style: NSAlert.Style) {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 }
 
@@ -354,9 +476,16 @@ final class FlitLauncherController {
     let timeZoneConverter: TimeZoneConverterProvider
     let weatherProvider: WeatherProvider
     let settingsActionProvider: SettingsActionProvider
+    let appleShortcutsProvider: AppleShortcutsProvider
+
+    let pluginSettingsStore: PluginSettingsStore
+    let pluginCacheStore: PluginCacheStore
+    let pluginManager: PluginManager
+    let pluginRegistryClient: PluginRegistryClient
 
     let panelVisibility = FlitPanelVisibility(isVisible: false)
     private var caffeinatePollTask: Task<Void, Never>?
+    private var hasPreservedState = false
 
     init() {
         let appIndex = AppIndexProvider(userDirectories: [])
@@ -370,6 +499,7 @@ final class FlitLauncherController {
         let timeZoneConverter = TimeZoneConverterProvider()
         let weatherProvider = WeatherProvider()
         let settingsActionProvider = SettingsActionProvider()
+        let appleShortcutsProvider = AppleShortcutsProvider()
 
         let registry = ActionRegistry(providers: [
             calculatorProvider,
@@ -382,11 +512,23 @@ final class FlitLauncherController {
             caffeinate,
             emojiCatalog,
             clipboardStore,
+            appleShortcutsProvider,
             settingsActionProvider
         ])
         let frecency = FrecencyStore()
         let executor = ActionExecutor(registry: registry, frecency: frecency)
         let settings = FlitSettingsStore.shared
+
+        let pluginSettingsStore = PluginSettingsStore()
+        let pluginCacheStore = PluginCacheStore()
+        let pluginManager = PluginManager(
+            registry: registry,
+            settingsStore: pluginSettingsStore,
+            cacheStore: pluginCacheStore
+        )
+        let registryCacheURL = PluginSettingsStore.defaultStorageDirectory()
+            .appendingPathComponent("registry-cache.json")
+        let pluginRegistryClient = PluginRegistryClient(cacheURL: registryCacheURL)
 
         self.appIndex = appIndex
         self.finderContext = finderContext
@@ -399,6 +541,12 @@ final class FlitLauncherController {
         self.timeZoneConverter = timeZoneConverter
         self.weatherProvider = weatherProvider
         self.settingsActionProvider = settingsActionProvider
+        self.appleShortcutsProvider = appleShortcutsProvider
+
+        self.pluginSettingsStore = pluginSettingsStore
+        self.pluginCacheStore = pluginCacheStore
+        self.pluginManager = pluginManager
+        self.pluginRegistryClient = pluginRegistryClient
 
         self.registry = registry
         self.frecency = frecency
@@ -414,7 +562,6 @@ final class FlitLauncherController {
 
     func start() {
         let settings = FlitSettingsStore.shared
-        SettingsWindowController.shared.configure(controller: self)
         panel.updateAppearance(override: colorScheme(for: settings.appearancePreference))
 
         settings.onAppearanceChanged = { [weak self] pref in
@@ -440,21 +587,40 @@ final class FlitLauncherController {
 
         clipboardStore.startMonitoring()
 
+        pluginManager.loadAll()
+        pluginManager.startWatching()
+
         let currency = currencyConverter
+        let shortcuts = appleShortcutsProvider
         Task.detached(priority: .utility) {
             await currency.refreshRatesIfNeeded()
         }
+        Task.detached(priority: .utility) {
+            await shortcuts.refreshCache()
+        }
 
         viewModel.onDismiss = { [weak self] in
-            self?.hidePanel()
+            self?.hidePanel(resetState: true)
         }
         viewModel.onRequestHideForPaste = { [weak self] in
             self?.panelVisibility.isVisible = false
             self?.panel.hidePanel()
         }
+        viewModel.onRequestPluginSetup = { [weak self] pluginID in
+            self?.hidePanel(resetState: false)
+            SettingsWindowController.shared.show(
+                settings: FlitSettingsStore.shared,
+                tab: .plugins,
+                focusedPluginID: pluginID
+            )
+        }
 
+        panel.onCancelRequested = { [weak self] in
+            self?.viewModel.handleEscape()
+            self?.scheduleFocusRestore()
+        }
         panel.onDismissRequested = { [weak self] in
-            self?.hidePanel()
+            self?.hidePanel(resetState: false)
         }
         panel.onKeyDown = { [weak self] event in
             self?.handleKeyDown(event) ?? false
@@ -476,29 +642,45 @@ final class FlitLauncherController {
         caffeinatePollTask?.cancel()
         caffeinatePollTask = nil
         clipboardStore.stopMonitoring()
+        pluginManager.stopWatching()
         appIndex.stopWatching()
     }
 
     func togglePanel() {
         if panel.isVisible {
-            hidePanel()
+            hidePanel(resetState: false)
         } else {
             showPanel()
         }
     }
 
     func showPanel() {
+        let shouldResume = hasPreservedState
+        hasPreservedState = false
+        let preferredFocusID = shouldResume ? preferredFocusFieldIdentifier() : FlitTextField.actionFieldIdentifier
+
         panelVisibility.isVisible = true
         panel.updateAppearance(override: colorScheme(for: FlitSettingsStore.shared.appearancePreference))
-        panel.showCapturingFrontmostApp { [weak self] previousApp in
-            self?.viewModel.prepareToShow(previousApp: previousApp)
+        panel.showCapturingFrontmostApp(preferredFocusIdentifier: preferredFocusID) { [weak self] previousApp in
+            if shouldResume {
+                self?.viewModel.resumeOnShow(previousApp: previousApp)
+            } else {
+                self?.viewModel.prepareToShow(previousApp: previousApp)
+            }
         }
     }
 
-    func hidePanel() {
+    func hidePanel(resetState: Bool = false) {
         panelVisibility.isVisible = false
         panel.hidePanel()
-        viewModel.resetForDismiss()
+        if resetState {
+            hasPreservedState = false
+            viewModel.resetForDismiss()
+            panel.resetContentSizeToIdle()
+        } else {
+            hasPreservedState = true
+            viewModel.pauseForHide()
+        }
     }
 
     private func mountRootView() {
@@ -530,6 +712,20 @@ final class FlitLauncherController {
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let keyCode = Int(event.keyCode)
+
+        // ⌘K toggles secondary actions popover when the active target/detail exposes secondary actions.
+        if keyCode == kVK_ANSI_K, flags == [.command],
+           viewModel.isSecondaryActionsOpen || !viewModel.activeTargetSecondaryActions.isEmpty {
+            viewModel.toggleSecondaryActions()
+            return true
+        }
+
+        // ⌘⏎ when a plugin form is active lets PluginFormView's .keyboardShortcut(.return, modifiers: .command) submit.
+        if (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter),
+           flags == [.command],
+           viewModel.activePluginForm != nil {
+            return false
+        }
 
         // ⌘G toggles Compact ↔ Rich prototype mode.
         if keyCode == kVK_ANSI_G, flags == [.command] {
@@ -563,6 +759,42 @@ final class FlitLauncherController {
 
         // Ignore other Cmd/Ctrl modified shortcuts so standard TextField editing works (⌘A, ⌘C, ⌘V, ⌘Z).
         if flags.contains(.command) || flags.contains(.control) {
+            return false
+        }
+
+        // When the ⌘K secondary actions popover is open, route navigation cleanly inside it.
+        if viewModel.isSecondaryActionsOpen {
+            switch keyCode {
+            case kVK_DownArrow:
+                viewModel.moveSecondaryActionSelection(by: 1)
+                return true
+            case kVK_UpArrow:
+                viewModel.moveSecondaryActionSelection(by: -1)
+                return true
+            case kVK_Return, kVK_ANSI_KeypadEnter:
+                Task { [weak self] in
+                    await self?.viewModel.executeSelectedSecondaryAction()
+                }
+                return true
+            case kVK_Escape:
+                viewModel.handleEscape()
+                scheduleFocusRestore()
+                return true
+            case kVK_Tab, kVK_LeftArrow, kVK_RightArrow:
+                return true
+            default:
+                return false
+            }
+        }
+
+        // While a native plugin form is active, let SwiftUI fields handle Return/Tab/Arrows/Delete normally;
+        // only intercept Escape to cancel cleanly.
+        if viewModel.activePluginForm != nil {
+            if keyCode == kVK_Escape {
+                viewModel.handleEscape()
+                scheduleFocusRestore()
+                return true
+            }
             return false
         }
 
@@ -618,18 +850,24 @@ final class FlitLauncherController {
         }
     }
 
+    private func preferredFocusFieldIdentifier() -> NSUserInterfaceItemIdentifier? {
+        if viewModel.activePluginForm != nil || viewModel.activePluginDetail != nil {
+            return nil
+        }
+        switch viewModel.state {
+        case .targetFilter:
+            return FlitTextField.targetFieldIdentifier
+        case .idleAction, .actionMatches:
+            return FlitTextField.actionFieldIdentifier
+        case .readyToRun:
+            return nil
+        }
+    }
+
     private func scheduleFocusRestore() {
         Task { @MainActor [weak self] in
             guard let self, self.panel.isVisible else { return }
-            let preferredID: NSUserInterfaceItemIdentifier? = switch self.viewModel.state {
-            case .targetFilter:
-                FlitTextField.targetFieldIdentifier
-            case .idleAction, .actionMatches:
-                FlitTextField.actionFieldIdentifier
-            case .readyToRun:
-                nil
-            }
-            if let preferredID {
+            if let preferredID = self.preferredFocusFieldIdentifier() {
                 self.panel.focusActiveTextField(preferring: preferredID)
             }
         }

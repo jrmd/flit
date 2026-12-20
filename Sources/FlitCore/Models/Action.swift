@@ -25,6 +25,7 @@ public enum ActionKind: String, Sendable, Codable, Hashable, CaseIterable {
     case currency
     case timeZone
     case weather
+    case plugin
     case custom
 }
 
@@ -108,19 +109,31 @@ public struct ExecutionFeedback: Sendable, Codable, Equatable {
     public let didCopyFallback: Bool
     public let shouldDismiss: Bool
     public let weatherReport: WeatherReport?
+    public let pluginDetail: PluginDetailSpec?
+    public let pluginForm: PluginFormSpec?
+    public let pluginPushStep: PluginBreadcrumbStep?
+    public let requiresPluginSetupID: String?
 
     public init(
         message: String,
         kind: Kind = .success,
         didCopyFallback: Bool = false,
         shouldDismiss: Bool = true,
-        weatherReport: WeatherReport? = nil
+        weatherReport: WeatherReport? = nil,
+        pluginDetail: PluginDetailSpec? = nil,
+        pluginForm: PluginFormSpec? = nil,
+        pluginPushStep: PluginBreadcrumbStep? = nil,
+        requiresPluginSetupID: String? = nil
     ) {
         self.message = message
         self.kind = kind
         self.didCopyFallback = didCopyFallback
         self.shouldDismiss = shouldDismiss
         self.weatherReport = weatherReport
+        self.pluginDetail = pluginDetail
+        self.pluginForm = pluginForm
+        self.pluginPushStep = pluginPushStep
+        self.requiresPluginSetupID = requiresPluginSetupID
     }
 
     public static func success(_ message: String, shouldDismiss: Bool = true) -> ExecutionFeedback {
@@ -183,6 +196,9 @@ public protocol ActionProvider: Sendable {
     /// Candidate targets for the given action and live target query string.
     func targets(for action: FlitAction, query: String) async -> [TargetItem]
 
+    /// Candidate targets for the given action, optional breadcrumb step, and live target query string.
+    func targets(for action: FlitAction, step: PluginBreadcrumbStep?, query: String) async -> [TargetItem]
+
     /// Optional synchronous fast path returning cached in-memory targets on the same keystroke frame
     /// (<0.5ms, zero disk I/O). Return `nil` when targets are not yet loaded or require async work.
     func targetsSync(for action: FlitAction, query: String) -> [TargetItem]?
@@ -193,10 +209,20 @@ public protocol ActionProvider: Sendable {
 
     /// Executes the selected action against the optional target.
     func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback
+
+    /// Executes the selected action with an optional breadcrumb step and submitted plugin form values.
+    func execute(action: FlitAction, step: PluginBreadcrumbStep?, target: TargetItem?, formValues: [String: String]?) async throws -> ExecutionFeedback
+
+    /// Executes a secondary action (`⌘K` popover or detail footer) for the given plugin target.
+    func executeSecondaryAction(_ secondary: PluginSecondaryAction, action: FlitAction, target: TargetItem) async throws -> ExecutionFeedback
 }
 
 public extension ActionProvider {
     var id: String { String(describing: Self.self) }
+
+    func targets(for action: FlitAction, step: PluginBreadcrumbStep?, query: String) async -> [TargetItem] {
+        await targets(for: action, query: query)
+    }
 
     func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
         nil
@@ -204,5 +230,13 @@ public extension ActionProvider {
 
     func directActions(for query: String, limit: Int) -> [ActionMatch] {
         []
+    }
+
+    func execute(action: FlitAction, step: PluginBreadcrumbStep?, target: TargetItem?, formValues: [String: String]?) async throws -> ExecutionFeedback {
+        try await execute(action: action, target: target)
+    }
+
+    func executeSecondaryAction(_ secondary: PluginSecondaryAction, action: FlitAction, target: TargetItem) async throws -> ExecutionFeedback {
+        throw FlitActionError.executionFailed("Unsupported secondary action")
     }
 }

@@ -61,20 +61,66 @@ public struct LauncherRootView: View {
 
     private var visibleFeedbackBanner: ExecutionFeedback? {
         guard viewModel.activeWeatherReport == nil,
+              viewModel.activePluginDetail == nil,
+              viewModel.activePluginForm == nil,
               let feedback = viewModel.lastFeedback,
               !feedback.shouldDismiss,
-              feedback.weatherReport == nil
+              feedback.weatherReport == nil,
+              feedback.pluginDetail == nil,
+              feedback.pluginForm == nil,
+              feedback.pluginPushStep == nil,
+              !feedback.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return nil
         }
         return feedback
     }
 
+    private var hasSecondaryPopoverOverlay: Bool {
+        viewModel.isSecondaryActionsOpen && !viewModel.secondaryActions.isEmpty
+    }
+
+    private var secondaryPopoverBottomPadding: CGFloat {
+        if viewModel.activePluginDetail != nil || viewModel.activeTargetUsesPreviewSplit {
+            return 44
+        }
+        return 8
+    }
+
     public var body: some View {
         VStack(spacing: FlitMetrics.capsuleToDropdownGap) {
             CapsuleBarView(viewModel: viewModel, focusRequestID: viewModel.focusRequestID)
 
-            if let report = viewModel.activeWeatherReport {
+            if let form = viewModel.activePluginForm {
+                PluginFormView(
+                    form: form,
+                    onSubmit: { values in
+                        Task { await viewModel.submitPluginForm(values: values) }
+                    },
+                    onCancel: {
+                        viewModel.handleEscape()
+                    }
+                )
+                .transition(
+                    .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                )
+            } else if let detail = viewModel.activePluginDetail {
+                PluginDetailView(
+                    detail: detail,
+                    onExecuteAction: { secondary in
+                        Task { await viewModel.executeSecondaryAction(secondary) }
+                    },
+                    onBack: {
+                        viewModel.handleEscape()
+                    }
+                )
+                .overlay(alignment: .bottomTrailing) {
+                    secondaryActionsOverlay
+                }
+                .transition(
+                    .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                )
+            } else if let report = viewModel.activeWeatherReport {
                 WeatherDetailView(
                     report: report,
                     temperatureUnit: viewModel.temperatureUnit,
@@ -83,6 +129,9 @@ public struct LauncherRootView: View {
                     },
                     onCopySummary: {
                         Task { await viewModel.copyActiveWeatherSummary() }
+                    },
+                    onBack: {
+                        viewModel.handleEscape()
                     }
                 )
                 .transition(
@@ -93,6 +142,9 @@ public struct LauncherRootView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             } else if viewModel.isDropdownVisible {
                 dropdownSurface
+                    .overlay(alignment: .bottomTrailing) {
+                        secondaryActionsOverlay
+                    }
                     .transition(
                         .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
                     )
@@ -130,12 +182,45 @@ public struct LauncherRootView: View {
         .onChange(of: viewModel.activeWeatherReport) { _, _ in
             reportCurrentContentSize()
         }
+        .onChange(of: viewModel.activePluginDetail) { _, _ in
+            reportCurrentContentSize()
+        }
+        .onChange(of: viewModel.activePluginForm) { _, _ in
+            reportCurrentContentSize()
+        }
+        .onChange(of: viewModel.breadcrumbStack.count) { _, _ in
+            reportCurrentContentSize()
+        }
+        .onChange(of: viewModel.isSecondaryActionsOpen) { _, _ in
+            reportCurrentContentSize()
+        }
+        .onChange(of: viewModel.activeTargetUsesPreviewSplit) { _, _ in
+            reportCurrentContentSize()
+        }
         .onChange(of: viewModel.isExecuting) { _, _ in
             reportCurrentContentSize()
         }
         .animation(.easeOut(duration: 0.14), value: viewModel.isDropdownVisible)
         .animation(.easeOut(duration: 0.14), value: viewModel.effectivePresentationMode)
         .animation(.easeOut(duration: 0.14), value: viewModel.activeWeatherReport != nil)
+        .animation(.easeOut(duration: 0.14), value: viewModel.activePluginDetail != nil)
+        .animation(.easeOut(duration: 0.14), value: viewModel.activePluginForm != nil)
+        .animation(.easeOut(duration: 0.12), value: viewModel.isSecondaryActionsOpen)
+    }
+
+    @ViewBuilder
+    private var secondaryActionsOverlay: some View {
+        if hasSecondaryPopoverOverlay {
+            PluginSecondaryActionsPopover(
+                actions: viewModel.secondaryActions,
+                selectedIndex: viewModel.secondaryActionIndex
+            ) { secondary in
+                Task { await viewModel.executeSecondaryAction(secondary) }
+            }
+            .padding(.trailing, 10)
+            .padding(.bottom, secondaryPopoverBottomPadding)
+            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
+        }
     }
 
     @ViewBuilder
@@ -160,8 +245,29 @@ public struct LauncherRootView: View {
 
         case .targetFilter:
             let rows = viewModel.visibleTargetMatches.map(CompactDropdownRow.from(target:))
-            if let prototypeKind = viewModel.activePrototypeKind,
-               viewModel.effectivePresentationMode == .rich {
+            if viewModel.activeTargetUsesPreviewSplit {
+                PluginPreviewSplitView(
+                    items: viewModel.visibleTargetMatches,
+                    selectedIndex: viewModel.selectedIndex,
+                    hasSecondaryActions: !viewModel.activeTargetSecondaryActions.isEmpty,
+                    onSelectIndex: { index in
+                        let items = viewModel.visibleTargetMatches
+                        guard items.indices.contains(index) else { return }
+                        if index == viewModel.selectedIndex {
+                            viewModel.selectTarget(items[index], executeImmediately: true)
+                        } else {
+                            if viewModel.isSecondaryActionsOpen {
+                                viewModel.toggleSecondaryActions()
+                            }
+                            viewModel.moveSelection(by: index - viewModel.selectedIndex)
+                        }
+                    },
+                    onToggleActions: {
+                        viewModel.toggleSecondaryActions()
+                    }
+                )
+            } else if let prototypeKind = viewModel.activePrototypeKind,
+                      viewModel.effectivePresentationMode == .rich {
                 // Rich views embed PrototypeModeToggle inside their docked footer.
                 richPrototypeMount(kind: prototypeKind)
             } else {
@@ -172,7 +278,9 @@ public struct LauncherRootView: View {
                 ) { index in
                     let items = viewModel.visibleTargetMatches
                     guard items.indices.contains(index) else { return }
-                    viewModel.selectTarget(items[index], executeImmediately: false)
+                    let executeImmediately = viewModel.selectedAction?.kind == .weather
+                        || viewModel.selectedAction?.kind == .plugin
+                    viewModel.selectTarget(items[index], executeImmediately: executeImmediately)
                 }
             }
 
@@ -283,7 +391,13 @@ public struct LauncherRootView: View {
             width = FlitMetrics.actionCapsuleWidth
         }
 
-        if viewModel.activeWeatherReport != nil {
+        if let form = viewModel.activePluginForm {
+            width = max(width, PluginFormView.popoverWidth)
+            height += FlitMetrics.capsuleToDropdownGap + PluginFormView.preferredHeight(for: form)
+        } else if viewModel.activePluginDetail != nil {
+            width = max(width, PluginDetailView.popoverWidth)
+            height += FlitMetrics.capsuleToDropdownGap + PluginDetailView.popoverHeight
+        } else if viewModel.activeWeatherReport != nil {
             width = max(width, WeatherDetailView.popoverWidth)
             height += FlitMetrics.capsuleToDropdownGap + WeatherDetailView.popoverHeight
         } else if viewModel.isExecuting && viewModel.selectedAction?.kind == .weather {
@@ -296,8 +410,11 @@ public struct LauncherRootView: View {
                 + 2
             height += FlitMetrics.capsuleToDropdownGap + dropdownHeight
         } else if viewModel.state == .targetFilter {
-            if let prototypeKind = viewModel.activePrototypeKind,
-               viewModel.effectivePresentationMode == .rich {
+            if viewModel.activeTargetUsesPreviewSplit {
+                width = max(width, PluginPreviewSplitView.popoverWidth)
+                height += FlitMetrics.capsuleToDropdownGap + PluginPreviewSplitView.popoverHeight
+            } else if let prototypeKind = viewModel.activePrototypeKind,
+                      viewModel.effectivePresentationMode == .rich {
                 switch prototypeKind {
                 case .emoji:
                     width = max(width, EmojiGridView.popoverWidth)

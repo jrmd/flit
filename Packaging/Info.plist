@@ -38,5 +38,16 @@
     <string>Flit uses your current location only when you request local weather.</string>
     <key>NSHumanReadableCopyright</key>
     <string>Flit Launcher</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.flit.launcher.deeplink</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>flit</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

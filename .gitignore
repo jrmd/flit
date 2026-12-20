@@ -19,3 +19,6 @@ Package.resolved
 *~
 .vscode/
 .idea/
+
+# Cloudflare Wrangler
+.wrangler/

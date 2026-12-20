@@ -294,6 +294,77 @@ struct WorldClockAndWeatherTests {
         #expect(copied[0].contains("London"))
     }
 
+    @Test("Weather state survives pauseForHide/resumeOnShow, unwinds via 3 Escapes, and clears on resetForDismiss")
+    @MainActor
+    func weatherStatePreservationAndEscapeUnwind() async {
+        let client = MockWeatherClient()
+        let location = MockLocationProvider(.success(ResolvedCoordinates(
+            latitude: 51.5074,
+            longitude: -0.1278,
+            locationName: "London",
+            country: "United Kingdom",
+            timeZoneIdentifier: "Europe/London"
+        )))
+        let weather = WeatherProvider(weatherClient: client, locationProvider: location)
+        let registry = ActionRegistry(providers: [weather])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-weather-preserve-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let frecency = FrecencyStore(fileURL: tempDir.appendingPathComponent("frecency.json"), autoSave: false)
+
+        var dismissed = 0
+        let vm = LauncherViewModel(registry: registry, frecency: frecency)
+        vm.onDismiss = { dismissed += 1 }
+
+        let action = weather.actions()[0]
+        vm.lockAction(action)
+        let currentLocTarget = vm.targetMatches.first!
+        _ = await vm.executeAction(action, target: currentLocTarget)
+
+        #expect(vm.activeWeatherReport?.locationName == "London")
+        #expect(vm.selectedAction?.id == WeatherProvider.actionID)
+        #expect(vm.selectedTarget?.id == currentLocTarget.id)
+        #expect(vm.state == .readyToRun)
+
+        let focusBeforeHide = vm.focusRequestID
+        vm.pauseForHide()
+        vm.resumeOnShow(previousApp: nil)
+
+        #expect(vm.activeWeatherReport?.locationName == "London")
+        #expect(vm.selectedAction?.id == WeatherProvider.actionID)
+        #expect(vm.selectedTarget?.id == currentLocTarget.id)
+        #expect(vm.state == .readyToRun)
+        #expect(vm.focusRequestID > focusBeforeHide)
+        #expect(dismissed == 0)
+
+        // Three consecutive Escapes unwind: Weather card -> targetFilter -> idleAction -> onDismiss.
+        vm.handleEscape()
+        #expect(vm.activeWeatherReport == nil)
+        #expect(vm.state == .targetFilter)
+        #expect(vm.selectedAction?.id == WeatherProvider.actionID)
+        #expect(dismissed == 0)
+
+        vm.handleEscape()
+        #expect(vm.state == .idleAction)
+        #expect(vm.selectedAction == nil)
+        #expect(dismissed == 0)
+
+        vm.handleEscape()
+        #expect(dismissed == 1)
+
+        // resetForDismiss clears everything back to idleAction with empty queries.
+        vm.lockAction(action)
+        vm.targetQuery = "Tokyo"
+        vm.resetForDismiss()
+        #expect(vm.state == .idleAction)
+        #expect(vm.actionQuery.isEmpty)
+        #expect(vm.targetQuery.isEmpty)
+        #expect(vm.selectedAction == nil)
+        #expect(vm.selectedTarget == nil)
+        #expect(vm.activeWeatherReport == nil)
+    }
+
     @Test("Weather report never populates lastFeedback and backing out or editing clears stale feedback")
     @MainActor
     func weatherFeedbackNeverSticksOnBackOut() async {
