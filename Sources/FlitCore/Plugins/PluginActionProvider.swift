@@ -519,7 +519,9 @@ public final class PluginActionProvider: ActionProvider, Sendable {
     // MARK: - URL Template Substitution
 
     /// Safely substitutes `{{query}}`, `{{settings.<key>}}`, and `{{item.<field>}}`
-    /// placeholders with RFC 3986 percent-encoding.
+    /// placeholders with RFC 3986 percent-encoding. Also accepts single-brace forms
+    /// (`{query}`, `{settings.<key>}`, `{item.<field>}`) for backward compatibility,
+    /// while leaving unrecognized single-brace tokens literal.
     public static func substituteURLTemplate(
         _ template: String,
         query: String,
@@ -531,34 +533,75 @@ public final class PluginActionProvider: ActionProvider, Sendable {
 
         var index = template.startIndex
         while index < template.endIndex {
-            guard template[index] == "{",
-                  let next = template.index(index, offsetBy: 1, limitedBy: template.endIndex),
-                  next < template.endIndex,
-                  template[next] == "{",
-                  let closeRange = template.range(of: "}}", range: template.index(after: next)..<template.endIndex) else {
+            guard template[index] == "{" else {
                 result.append(template[index])
                 index = template.index(after: index)
                 continue
             }
 
-            let rawKey = template[template.index(after: next)..<closeRange.lowerBound]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let afterOpen = template.index(after: index)
+            if afterOpen < template.endIndex, template[afterOpen] == "{",
+               let closeRange = template.range(of: "}}", range: template.index(after: afterOpen)..<template.endIndex) {
+                let rawKey = template[template.index(after: afterOpen)..<closeRange.lowerBound]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            let replacement: String
-            if rawKey == "query" {
-                replacement = percentEncode(query)
-            } else if rawKey.hasPrefix("settings.") {
-                let settingKey = String(rawKey.dropFirst("settings.".count))
-                replacement = percentEncode(settings[settingKey] ?? "")
-            } else if rawKey.hasPrefix("item.") {
-                let fieldKey = String(rawKey.dropFirst("item.".count))
-                replacement = percentEncode(itemData[fieldKey] ?? "")
-            } else {
-                replacement = ""
+                let replacement: String
+                if rawKey == "query" {
+                    replacement = percentEncode(query)
+                } else if rawKey.hasPrefix("settings.") {
+                    let settingKey = String(rawKey.dropFirst("settings.".count))
+                    replacement = percentEncode(settings[settingKey] ?? "")
+                } else if rawKey.hasPrefix("item.") {
+                    let fieldKey = String(rawKey.dropFirst("item.".count))
+                    replacement = percentEncode(itemData[fieldKey] ?? "")
+                } else {
+                    replacement = ""
+                }
+
+                result.append(replacement)
+                index = closeRange.upperBound
+                continue
             }
 
-            result.append(replacement)
-            index = closeRange.upperBound
+            // Tolerate single-brace known placeholders ({query}, {settings.<key>}, {item.<field>}).
+            if afterOpen < template.endIndex, template[afterOpen] != "{" {
+                var scan = afterOpen
+                var closeIndex: String.Index?
+                while scan < template.endIndex {
+                    let ch = template[scan]
+                    if ch == "{" {
+                        break
+                    }
+                    if ch == "}" {
+                        closeIndex = scan
+                        break
+                    }
+                    scan = template.index(after: scan)
+                }
+
+                if let closeIndex {
+                    let rawKey = template[afterOpen..<closeIndex]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if rawKey == "query" {
+                        result.append(percentEncode(query))
+                        index = template.index(after: closeIndex)
+                        continue
+                    } else if rawKey.hasPrefix("settings.") {
+                        let settingKey = String(rawKey.dropFirst("settings.".count))
+                        result.append(percentEncode(settings[settingKey] ?? ""))
+                        index = template.index(after: closeIndex)
+                        continue
+                    } else if rawKey.hasPrefix("item.") {
+                        let fieldKey = String(rawKey.dropFirst("item.".count))
+                        result.append(percentEncode(itemData[fieldKey] ?? ""))
+                        index = template.index(after: closeIndex)
+                        continue
+                    }
+                }
+            }
+
+            result.append(template[index])
+            index = afterOpen
         }
 
         return result

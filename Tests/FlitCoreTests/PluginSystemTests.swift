@@ -966,6 +966,17 @@ struct PluginLoaderTests {
         #expect(encoded.contains("file=Daily%2F2026-12-20.md"))
         #expect(encoded.contains("q=hello%20world%2Ftest"))
 
+        let singleBraceEncoded = PluginActionProvider.substituteURLTemplate(
+            "obsidian://open?vault={settings.vault}&file={item.path}&q={query}&keep={other}",
+            query: "hello world/test",
+            settings: ["vault": "My Vault"],
+            itemData: ["path": "Daily/2026-12-20.md"]
+        )
+        #expect(singleBraceEncoded.contains("vault=My%20Vault"))
+        #expect(singleBraceEncoded.contains("file=Daily%2F2026-12-20.md"))
+        #expect(singleBraceEncoded.contains("q=hello%20world%2Ftest"))
+        #expect(singleBraceEncoded.contains("keep={other}"))
+
         let manifest = makeTestManifest(
             id: "notes",
             name: "Notes",
