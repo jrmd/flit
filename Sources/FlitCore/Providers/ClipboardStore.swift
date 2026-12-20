@@ -728,8 +728,12 @@ public final class ClipboardStore: ActionProvider, Sendable {
         ]
     }
 
-    public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+    public func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
         items(query: query)
+    }
+
+    public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+        targetsSync(for: action, query: query) ?? []
     }
 
     public func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {

@@ -135,6 +135,7 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         var lastRefreshedAt: Date?
         var isRefreshing: Bool = false
         var needsRefresh: Bool = false
+        var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
     /// Weak reference holder retained by FSEvents C callback context to avoid dangling pointers.
@@ -265,6 +266,14 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         ]
     }
 
+    public func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
+        guard action.id == Self.openActionID else { return nil }
+        let hasIndexed = state.withLock { $0.lastRefreshedAt != nil }
+        guard hasIndexed else { return nil }
+        let isEmptyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return searchSnapshot(query: query, includeUserItems: true, limit: isEmptyQuery ? nil : 60)
+    }
+
     public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
         guard action.id == Self.openActionID else { return [] }
         await ensureInitialIndex()
@@ -378,7 +387,21 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             indexState.needsRefresh = false
             return true
         }
-        guard shouldStart else { return }
+        guard shouldStart else {
+            await withCheckedContinuation { continuation in
+                let resumeNow = state.withLock { indexState -> Bool in
+                    if indexState.isRefreshing {
+                        indexState.refreshWaiters.append(continuation)
+                        return false
+                    }
+                    return true
+                }
+                if resumeNow {
+                    continuation.resume()
+                }
+            }
+            return
+        }
 
         let appDirs = self.appDirectories
         let userDirs = self.userDirectories
@@ -401,7 +424,7 @@ public final class AppIndexProvider: ActionProvider, Sendable {
                 return (builtAppRecords, builtUserRecords, sortedAll, sortedApps)
             }.value
 
-            let shouldLoop = state.withLock { indexState -> Bool in
+            let outcome = state.withLock { indexState -> (shouldLoop: Bool, waiters: [CheckedContinuation<Void, Never>]) in
                 indexState.appRecords = appRecords
                 indexState.userRecords = userRecords
                 indexState.preSortedEmptyTargets = emptyAll
@@ -410,13 +433,21 @@ public final class AppIndexProvider: ActionProvider, Sendable {
 
                 if indexState.needsRefresh {
                     indexState.needsRefresh = false
-                    return true
+                    return (true, [])
                 }
                 indexState.isRefreshing = false
-                return false
+                let waiters = indexState.refreshWaiters
+                indexState.refreshWaiters = []
+                return (false, waiters)
             }
 
-            if !shouldLoop {
+            if !outcome.waiters.isEmpty {
+                for waiter in outcome.waiters {
+                    waiter.resume()
+                }
+            }
+
+            if !outcome.shouldLoop {
                 break
             }
         }
@@ -619,11 +650,15 @@ public final class AppIndexProvider: ActionProvider, Sendable {
 
         func evaluate(_ records: [SearchRecord]) {
             for record in records {
+                // Never match `.app` subtitle ("/Applications") on non-empty queries.
+                let searchableSubtitle: PreparedSearchEntry? = record.entry.kind == .app
+                    ? nil
+                    : record.preparedSubtitle
                 guard let best = FuzzyMatcher.matchBest(
                     preparedQuery: preparedQuery,
                     title: record.preparedTitle,
                     aliases: record.preparedAliases,
-                    subtitle: record.preparedSubtitle
+                    subtitle: searchableSubtitle
                 ) else {
                     continue
                 }
@@ -696,28 +731,44 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         }
     }
 
+    private static func isExcludedAppBundle(url: URL, excludeCoreServices: Bool) -> Bool {
+        let path = url.standardizedFileURL.path
+        let stem = url.deletingPathExtension().lastPathComponent
+        if stem.contains(" Helper") {
+            return true
+        }
+        if path.contains(".app/") {
+            return true
+        }
+        if excludeCoreServices && path.hasPrefix("/System/Library/CoreServices/") {
+            return true
+        }
+        return false
+    }
+
     private static func captureRunningApps() -> (paths: Set<String>, entries: [RunningAppInfo]) {
         var paths = Set<String>()
         var entries: [RunningAppInfo] = []
 
         for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular else { continue }
             guard let bundleURL = app.bundleURL else { continue }
-            let path = bundleURL.standardizedFileURL.path
-            guard !path.isEmpty else { continue }
+            let standardized = bundleURL.standardizedFileURL
+            let path = standardized.path
+            guard !path.isEmpty, path.hasSuffix(".app") else { continue }
+            guard !isExcludedAppBundle(url: standardized, excludeCoreServices: false) else { continue }
 
             paths.insert(path)
 
-            if app.activationPolicy == .regular || path.hasSuffix(".app") {
-                let rawName = app.localizedName ?? bundleURL.deletingPathExtension().lastPathComponent
-                if !rawName.isEmpty {
-                    entries.append(
-                        RunningAppInfo(
-                            url: bundleURL,
-                            name: rawName,
-                            bundleIdentifier: app.bundleIdentifier
-                        )
+            let rawName = app.localizedName ?? standardized.deletingPathExtension().lastPathComponent
+            if !rawName.isEmpty {
+                entries.append(
+                    RunningAppInfo(
+                        url: standardized,
+                        name: rawName,
+                        bundleIdentifier: app.bundleIdentifier
                     )
-                }
+                )
             }
         }
 
@@ -749,6 +800,7 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             let path = standardized.path
             guard byPath[path] == nil else { continue }
             guard path.hasSuffix(".app"), fileManager.fileExists(atPath: path) else { continue }
+            guard !isExcludedAppBundle(url: standardized, excludeCoreServices: false) else { continue }
 
             byPath[path] = makeAppEntry(
                 url: standardized,
@@ -758,7 +810,8 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             )
         }
 
-        return byPath.values.sorted { lhs, rhs in
+        let deduplicated = deduplicateApps(Array(byPath.values))
+        return deduplicated.sorted { lhs, rhs in
             let lhsScore = emptyQueryScore(for: lhs)
             let rhsScore = emptyQueryScore(for: rhs)
             if lhsScore != rhsScore {
@@ -766,6 +819,70 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    /// Deduplicates identical display names when `bundleIdentifier` matches or both bundles live
+    /// in the same directory, keeping the primary entry.
+    private static func deduplicateApps(_ apps: [IndexedEntry]) -> [IndexedEntry] {
+        func prefers(_ candidate: IndexedEntry, over existing: IndexedEntry) -> Bool {
+            if candidate.isRunning != existing.isRunning {
+                return candidate.isRunning && !existing.isRunning
+            }
+            let candStem = candidate.url.deletingPathExtension().lastPathComponent
+            let existStem = existing.url.deletingPathExtension().lastPathComponent
+            let candExactStem = candStem.caseInsensitiveCompare(candidate.name) == .orderedSame
+            let existExactStem = existStem.caseInsensitiveCompare(existing.name) == .orderedSame
+            if candExactStem != existExactStem {
+                return candExactStem && !existExactStem
+            }
+            if candidate.path.count != existing.path.count {
+                return candidate.path.count < existing.path.count
+            }
+            return candidate.path < existing.path
+        }
+
+        var winners: [IndexedEntry] = []
+        winners.reserveCapacity(apps.count)
+        var indexByName: [String: [Int]] = [:]
+        var indexByBundleID: [String: Int] = [:]
+
+        for app in apps {
+            let nameKey = app.name.lowercased()
+            let parentPath = app.url.deletingLastPathComponent().path
+            let bundleID = app.bundleIdentifier?.lowercased()
+
+            var duplicateIndex: Int?
+            if let bundleID, !bundleID.isEmpty, let existingIdx = indexByBundleID[bundleID] {
+                duplicateIndex = existingIdx
+            } else if let indices = indexByName[nameKey] {
+                for existingIdx in indices {
+                    let existing = winners[existingIdx]
+                    if existing.url.deletingLastPathComponent().path == parentPath {
+                        duplicateIndex = existingIdx
+                        break
+                    }
+                }
+            }
+
+            if let duplicateIndex {
+                let existing = winners[duplicateIndex]
+                if prefers(app, over: existing) {
+                    winners[duplicateIndex] = app
+                    if let bundleID, !bundleID.isEmpty {
+                        indexByBundleID[bundleID] = duplicateIndex
+                    }
+                }
+            } else {
+                let idx = winners.count
+                winners.append(app)
+                indexByName[nameKey, default: []].append(idx)
+                if let bundleID, !bundleID.isEmpty {
+                    indexByBundleID[bundleID] = idx
+                }
+            }
+        }
+
+        return winners
     }
 
     private static func scanAppDirectory(
@@ -789,6 +906,7 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             let standardized = child.standardizedFileURL
             let path = standardized.path
             if standardized.pathExtension.lowercased() == "app" {
+                guard !isExcludedAppBundle(url: standardized, excludeCoreServices: true) else { continue }
                 guard byPath[path] == nil else { continue }
                 let isRunning = runningPaths.contains(path)
                 byPath[path] = makeAppEntry(

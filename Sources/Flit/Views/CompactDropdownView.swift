@@ -45,7 +45,7 @@ public struct CompactDropdownView: View {
                                     isActive: index == selectedIndex,
                                     palette: palette
                                 )
-                                .id(index)
+                                .id(row.id)
                                 .contentShape(RoundedRectangle(cornerRadius: FlitMetrics.rowRadius, style: .continuous))
                                 .onTapGesture {
                                     onSelectRow(index)
@@ -59,12 +59,16 @@ public struct CompactDropdownView: View {
                     .onChange(of: selectedIndex) { _, newIndex in
                         guard rows.indices.contains(newIndex) else { return }
                         withAnimation(.easeOut(duration: 0.08)) {
-                            proxy.scrollTo(newIndex)
+                            proxy.scrollTo(rows[newIndex].id)
                         }
+                    }
+                    .onChange(of: rows.first?.id) { _, firstID in
+                        guard let firstID else { return }
+                        proxy.scrollTo(firstID, anchor: .top)
                     }
                     .onAppear {
                         if rows.indices.contains(selectedIndex) {
-                            proxy.scrollTo(selectedIndex)
+                            proxy.scrollTo(rows[selectedIndex].id)
                         }
                     }
                 }

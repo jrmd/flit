@@ -34,8 +34,14 @@ public struct PreparedQuery: Sendable, Equatable {
     fileprivate let asciiLowerBytes: [UInt8]
     fileprivate let rawChars: [Character]
     fileprivate let foldedChars: [String]
+    fileprivate let hasMultipleTokens: Bool
+    fileprivate let tokens: [PreparedQuery]
 
     public init(_ query: String) {
+        self.init(query, splitTokens: true)
+    }
+
+    private init(_ query: String, splitTokens: Bool) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         self.raw = trimmed
         if trimmed.isEmpty {
@@ -45,6 +51,8 @@ public struct PreparedQuery: Sendable, Equatable {
             self.asciiLowerBytes = []
             self.rawChars = []
             self.foldedChars = []
+            self.hasMultipleTokens = false
+            self.tokens = []
             return
         }
 
@@ -77,6 +85,20 @@ public struct PreparedQuery: Sendable, Equatable {
             let chars = Array(trimmed)
             self.rawChars = chars
             self.foldedChars = chars.map(FuzzyMatcher.foldCharacter)
+        }
+
+        if splitTokens && trimmed.contains(where: { $0.isWhitespace }) {
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
+            if parts.count > 1 {
+                self.hasMultipleTokens = true
+                self.tokens = parts.map { PreparedQuery(String($0), splitTokens: false) }
+            } else {
+                self.hasMultipleTokens = false
+                self.tokens = []
+            }
+        } else {
+            self.hasMultipleTokens = false
+            self.tokens = []
         }
     }
 }
@@ -173,7 +195,7 @@ public enum FuzzyMatcher {
         guard !candidate.isEmpty else { return nil }
 
         // Direct zero-alloc ASCII fast path when both query and candidate are pure ASCII.
-        if preparedQuery.isASCII, candidate.utf8.count >= preparedQuery.asciiLowerBytes.count {
+        if preparedQuery.isASCII, !preparedQuery.hasMultipleTokens, candidate.utf8.count >= preparedQuery.asciiLowerBytes.count {
             let isCandASCII = candidate.utf8.allSatisfy { $0 < 0x80 }
             if isCandASCII {
                 let result: FuzzyMatchResult? = candidate.utf8.withContiguousStorageIfAvailable { buf in
@@ -187,7 +209,9 @@ public enum FuzzyMatcher {
                     qLower: preparedQuery.asciiLowerBytes,
                     cRaw: Array(candidate.utf8)
                 )
-                return result
+                if let result { return result }
+                // Fall through to typo check when query length >= 4.
+                guard preparedQuery.asciiLowerBytes.count >= 4 else { return nil }
             }
         }
 
@@ -203,12 +227,41 @@ public enum FuzzyMatcher {
     }
 
     /// Fastest hot-path match: precomputed `PreparedQuery` against pre-indexed `PreparedSearchEntry`.
+    /// Supports exact/prefix/word-boundary/subsequence fast paths, multi-token queries
+    /// (in-order and out-of-order), and bounded 1-typo fallback for queries of length >= 4.
     public static func match(preparedQuery query: PreparedQuery, in entry: PreparedSearchEntry) -> FuzzyMatchResult? {
         guard !query.isEmpty else {
             return FuzzyMatchResult(score: 0, matchedRanges: [], matchedOffsets: [], isExact: false, isPrefix: false)
         }
         guard entry.count > 0 else { return nil }
 
+        // 1. Try strict single-string exact/prefix/subsequence match first.
+        let strictMatch = matchStrict(preparedQuery: query, in: entry)
+        if let strictMatch, strictMatch.isExact || strictMatch.isPrefix {
+            return strictMatch
+        }
+
+        // 2. Multi-token matching (e.g. "sys set", "set sys", "system setings").
+        // Prefer the higher score when a multi-token query also happens to be a loose subsequence.
+        if query.hasMultipleTokens {
+            if let multi = matchMultiToken(tokens: query.tokens, in: entry) {
+                if let strictMatch, strictMatch.score >= multi.score {
+                    return strictMatch
+                }
+                return multi
+            }
+            return strictMatch
+        }
+
+        if let strictMatch {
+            return strictMatch
+        }
+
+        // 3. Bounded 1-typo fallback (only for single-token queries of length >= 4).
+        return matchSingleTypo(preparedQuery: query, in: entry)
+    }
+
+    private static func matchStrict(preparedQuery query: PreparedQuery, in entry: PreparedSearchEntry) -> FuzzyMatchResult? {
         // Zero-allocation ASCII fast path.
         if query.isASCII && entry.isASCII {
             guard query.asciiLowerBytes.count <= entry.count else { return nil }
@@ -253,6 +306,342 @@ public enum FuzzyMatcher {
             cFolded: cFolded,
             boundaries: boundaries
         )
+    }
+
+    private static func matchMultiToken(tokens: [PreparedQuery], in entry: PreparedSearchEntry) -> FuzzyMatchResult? {
+        guard !tokens.isEmpty else { return nil }
+
+        var allOffsets: [Int] = []
+        var tokenStarts: [Int] = []
+        tokenStarts.reserveCapacity(tokens.count)
+        var usedTypo = false
+        var boundaryHits = 0
+        var prefixHits = 0
+
+        for token in tokens {
+            let matchResult: FuzzyMatchResult
+            let isTypo: Bool
+            if let strict = matchStrict(preparedQuery: token, in: entry) {
+                matchResult = strict
+                isTypo = false
+            } else if let typo = matchSingleTypo(preparedQuery: token, in: entry) {
+                matchResult = typo
+                isTypo = true
+            } else {
+                return nil
+            }
+
+            if isTypo { usedTypo = true }
+            if matchResult.isPrefix || matchResult.isExact { prefixHits += 1 }
+            if let first = matchResult.matchedOffsets.first {
+                tokenStarts.append(first)
+                if entry.isASCII {
+                    if first < entry.asciiWordBoundaries.count && entry.asciiWordBoundaries[first] {
+                        boundaryHits += 1
+                    }
+                } else if first < entry.charWordBoundaries.count && entry.charWordBoundaries[first] {
+                    boundaryHits += 1
+                }
+            }
+            allOffsets.append(contentsOf: matchResult.matchedOffsets)
+        }
+
+        // Determine whether token starting offsets are strictly in-order.
+        var inOrder = true
+        if tokenStarts.count > 1 {
+            for i in 1..<tokenStarts.count {
+                if tokenStarts[i] < tokenStarts[i - 1] {
+                    inOrder = false
+                    break
+                }
+            }
+        }
+
+        // Deduplicate & sort matched offsets for clean range merging.
+        allOffsets.sort()
+        var uniqueOffsets: [Int] = []
+        uniqueOffsets.reserveCapacity(allOffsets.count)
+        for offset in allOffsets {
+            if uniqueOffsets.last != offset {
+                uniqueOffsets.append(offset)
+            }
+        }
+
+        let lengthPenalty = Double(max(0, entry.count - uniqueOffsets.count)) * 0.55
+        let baseScore: Double
+        if usedTypo {
+            // Keep typo-rescued multi-token matches cleanly below strict matches (target ~220–340).
+            baseScore = (inOrder ? 290.0 : 240.0) + Double(boundaryHits * 12) + Double(prefixHits * 8) - lengthPenalty
+            return FuzzyMatchResult(
+                score: min(340.0, max(180.0, baseScore)),
+                matchedRanges: mergeRanges(uniqueOffsets),
+                matchedOffsets: uniqueOffsets,
+                isExact: false,
+                isPrefix: false
+            )
+        } else if inOrder {
+            // In-order word-boundary token matches (target ~600–760).
+            baseScore = 620.0 + Double(boundaryHits * 28) + Double(prefixHits * 14) + Double(uniqueOffsets.count * 4) - lengthPenalty
+            return FuzzyMatchResult(
+                score: min(760.0, max(520.0, baseScore)),
+                matchedRanges: mergeRanges(uniqueOffsets),
+                matchedOffsets: uniqueOffsets,
+                isExact: false,
+                isPrefix: false
+            )
+        } else {
+            // Out-of-order token matches (target ~420–560).
+            baseScore = 440.0 + Double(boundaryHits * 24) + Double(prefixHits * 12) + Double(uniqueOffsets.count * 3) - lengthPenalty
+            return FuzzyMatchResult(
+                score: min(560.0, max(380.0, baseScore)),
+                matchedRanges: mergeRanges(uniqueOffsets),
+                matchedOffsets: uniqueOffsets,
+                isExact: false,
+                isPrefix: false
+            )
+        }
+    }
+
+    private static func matchSingleTypo(preparedQuery query: PreparedQuery, in entry: PreparedSearchEntry) -> FuzzyMatchResult? {
+        if query.isASCII && entry.isASCII {
+            let q = query.asciiLowerBytes
+            guard q.count >= 4 else { return nil }
+            return matchSingleTypoASCII(qLower: q, cLower: entry.asciiLowerBytes, cRaw: entry.asciiRawBytes)
+        }
+
+        let qFolded = query.isASCII ? Array(query.raw).map(foldCharacter) : query.foldedChars
+        guard qFolded.count >= 4 else { return nil }
+        let cFolded = entry.isASCII ? Array(entry.text).map(foldCharacter) : entry.foldedChars
+        return matchSingleTypoUnicode(qFolded: qFolded, cFolded: cFolded)
+    }
+
+    private static func matchSingleTypoASCII(qLower: [UInt8], cLower: [UInt8], cRaw: [UInt8]) -> FuzzyMatchResult? {
+        let qLen = qLower.count
+        let cLen = cLower.count
+        guard cLen >= 3 else { return nil }
+
+        // 1. Whole-title edit distance <= 1 (e.g. "antigrvity" -> "Antigravity", "system setings" -> "System Settings").
+        if abs(qLen - cLen) <= 1, isWithinEditDistance1ASCII(qLower, 0..<qLen, cLower, 0..<cLen) {
+            let offsets = Array(0..<cLen)
+            let score = min(340.0, max(280.0, 330.0 - Double(abs(cLen - qLen)) * 10.0))
+            return FuzzyMatchResult(
+                score: score,
+                matchedRanges: [MatchedRange(lowerBound: 0, upperBound: cLen)],
+                matchedOffsets: offsets,
+                isExact: false,
+                isPrefix: false
+            )
+        }
+
+        // 2. Individual word (or prefix of whole title / word) edit distance <= 1 (e.g. "systm" -> "System").
+        var wordStart = 0
+        var bestRange: Range<Int>?
+        var bestScore = -Double.infinity
+
+        var i = 0
+        while i <= cLen {
+            let isEnd = (i == cLen)
+            let isSep = !isEnd && isASCIISeparator(cRaw[i])
+            if isEnd || isSep {
+                if i > wordStart {
+                    let wLen = i - wordStart
+                    // Whole word match with 1 typo.
+                    if abs(qLen - wLen) <= 1, isWithinEditDistance1ASCII(qLower, 0..<qLen, cLower, wordStart..<i) {
+                        let startPenalty = wordStart == 0 ? 0.0 : 25.0
+                        let lengthPenalty = Double(max(0, cLen - wLen)) * 0.8
+                        let s = min(315.0, max(185.0, 300.0 - startPenalty - lengthPenalty))
+                        if s > bestScore {
+                            bestScore = s
+                            bestRange = wordStart..<i
+                        }
+                    } else if wLen > qLen + 1 {
+                        // Prefix of word with 1 typo (test qLen-1, qLen, qLen+1 lengths).
+                        let minP = max(3, qLen - 1)
+                        let maxP = min(wLen, qLen + 1)
+                        for pLen in minP...maxP {
+                            if isWithinEditDistance1ASCII(qLower, 0..<qLen, cLower, wordStart..<(wordStart + pLen)) {
+                                let startPenalty = wordStart == 0 ? 0.0 : 28.0
+                                let lengthPenalty = Double(max(0, cLen - pLen)) * 0.7
+                                let s = min(285.0, max(180.0, 270.0 - startPenalty - lengthPenalty))
+                                if s > bestScore {
+                                    bestScore = s
+                                    bestRange = wordStart..<(wordStart + pLen)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                wordStart = i + 1
+            }
+            i += 1
+        }
+
+        if let range = bestRange {
+            return FuzzyMatchResult(
+                score: bestScore,
+                matchedRanges: [MatchedRange(range)],
+                matchedOffsets: Array(range),
+                isExact: false,
+                isPrefix: false
+            )
+        }
+        return nil
+    }
+
+    private static func isWithinEditDistance1ASCII(
+        _ a: [UInt8], _ aRange: Range<Int>,
+        _ b: [UInt8], _ bRange: Range<Int>
+    ) -> Bool {
+        let lenA = aRange.count
+        let lenB = bRange.count
+        let diff = abs(lenA - lenB)
+        guard diff <= 1 else { return false }
+
+        if diff == 0 {
+            var i = 0
+            while i < lenA {
+                if a[aRange.lowerBound + i] != b[bRange.lowerBound + i] {
+                    // Check adjacent transposition (Damerau).
+                    if i + 1 < lenA,
+                       a[aRange.lowerBound + i] == b[bRange.lowerBound + i + 1],
+                       a[aRange.lowerBound + i + 1] == b[bRange.lowerBound + i] {
+                        var k = i + 2
+                        while k < lenA {
+                            if a[aRange.lowerBound + k] != b[bRange.lowerBound + k] { return false }
+                            k += 1
+                        }
+                        return true
+                    }
+                    // Check single substitution.
+                    var k = i + 1
+                    while k < lenA {
+                        if a[aRange.lowerBound + k] != b[bRange.lowerBound + k] { return false }
+                        k += 1
+                    }
+                    return true
+                }
+                i += 1
+            }
+            return true
+        }
+
+        // Single insertion or deletion.
+        let (shorter, sStart, sLen, longer, lStart, lLen) = lenA < lenB
+            ? (a, aRange.lowerBound, lenA, b, bRange.lowerBound, lenB)
+            : (b, bRange.lowerBound, lenB, a, aRange.lowerBound, lenA)
+        var si = 0
+        var li = 0
+        var skipped = false
+        while si < sLen && li < lLen {
+            if shorter[sStart + si] == longer[lStart + li] {
+                si += 1
+                li += 1
+            } else if !skipped {
+                skipped = true
+                li += 1
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func matchSingleTypoUnicode(qFolded: [String], cFolded: [String]) -> FuzzyMatchResult? {
+        let qLen = qFolded.count
+        let cLen = cFolded.count
+        guard cLen >= 3 else { return nil }
+
+        if abs(qLen - cLen) <= 1, isWithinEditDistance1Unicode(qFolded, 0..<qLen, cFolded, 0..<cLen) {
+            return FuzzyMatchResult(
+                score: min(340.0, max(280.0, 330.0 - Double(abs(cLen - qLen)) * 10.0)),
+                matchedRanges: [MatchedRange(lowerBound: 0, upperBound: cLen)],
+                matchedOffsets: Array(0..<cLen),
+                isExact: false,
+                isPrefix: false
+            )
+        }
+
+        var wordStart = 0
+        var i = 0
+        while i <= cLen {
+            let isEnd = (i == cLen)
+            let isSep = !isEnd && (cFolded[i].count == 1 && separators.contains(cFolded[i].first!))
+            if isEnd || isSep {
+                if i > wordStart {
+                    let wLen = i - wordStart
+                    if abs(qLen - wLen) <= 1, isWithinEditDistance1Unicode(qFolded, 0..<qLen, cFolded, wordStart..<i) {
+                        let startPenalty = wordStart == 0 ? 0.0 : 25.0
+                        let lengthPenalty = Double(max(0, cLen - wLen)) * 0.8
+                        return FuzzyMatchResult(
+                            score: min(315.0, max(185.0, 300.0 - startPenalty - lengthPenalty)),
+                            matchedRanges: [MatchedRange(lowerBound: wordStart, upperBound: i)],
+                            matchedOffsets: Array(wordStart..<i),
+                            isExact: false,
+                            isPrefix: false
+                        )
+                    }
+                }
+                wordStart = i + 1
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func isWithinEditDistance1Unicode(
+        _ a: [String], _ aRange: Range<Int>,
+        _ b: [String], _ bRange: Range<Int>
+    ) -> Bool {
+        let lenA = aRange.count
+        let lenB = bRange.count
+        let diff = abs(lenA - lenB)
+        guard diff <= 1 else { return false }
+
+        if diff == 0 {
+            var i = 0
+            while i < lenA {
+                if a[aRange.lowerBound + i] != b[bRange.lowerBound + i] {
+                    if i + 1 < lenA,
+                       a[aRange.lowerBound + i] == b[bRange.lowerBound + i + 1],
+                       a[aRange.lowerBound + i + 1] == b[bRange.lowerBound + i] {
+                        var k = i + 2
+                        while k < lenA {
+                            if a[aRange.lowerBound + k] != b[bRange.lowerBound + k] { return false }
+                            k += 1
+                        }
+                        return true
+                    }
+                    var k = i + 1
+                    while k < lenA {
+                        if a[aRange.lowerBound + k] != b[bRange.lowerBound + k] { return false }
+                        k += 1
+                    }
+                    return true
+                }
+                i += 1
+            }
+            return true
+        }
+
+        let (shorter, sStart, sLen, longer, lStart, lLen) = lenA < lenB
+            ? (a, aRange.lowerBound, lenA, b, bRange.lowerBound, lenB)
+            : (b, bRange.lowerBound, lenB, a, aRange.lowerBound, lenA)
+        var si = 0
+        var li = 0
+        var skipped = false
+        while si < sLen && li < lLen {
+            if shorter[sStart + si] == longer[lStart + li] {
+                si += 1
+                li += 1
+            } else if !skipped {
+                skipped = true
+                li += 1
+            } else {
+                return false
+            }
+        }
+        return true
     }
 
     /// Evaluates `query` against a title, optional aliases, and optional subtitle,

@@ -593,7 +593,17 @@ final class FlitLauncherController {
     private func scheduleFocusRestore() {
         Task { @MainActor [weak self] in
             guard let self, self.panel.isVisible else { return }
-            self.panel.focusActiveTextField()
+            let preferredID: NSUserInterfaceItemIdentifier? = switch self.viewModel.state {
+            case .targetFilter:
+                FlitTextField.targetFieldIdentifier
+            case .idleAction, .actionMatches:
+                FlitTextField.actionFieldIdentifier
+            case .readyToRun:
+                nil
+            }
+            if let preferredID {
+                self.panel.focusActiveTextField(preferring: preferredID)
+            }
         }
     }
 

@@ -102,20 +102,21 @@ public final class LauncherPanel: NSPanel {
         alphaValue = 1.0
         makeKeyAndOrderFront(nil)
         orderFrontRegardless()
-        focusActiveTextField()
+        focusActiveTextField(preferring: FlitTextField.actionFieldIdentifier)
 
         // Ensure first responder sticks after SwiftUI layout commits on repeated toggles.
         Task { @MainActor [weak self] in
             guard let self, self.isVisible else { return }
-            self.focusActiveTextField()
+            self.focusActiveTextField(preferring: FlitTextField.actionFieldIdentifier)
         }
     }
 
-    /// Finds the active editable `NSTextField` inside the panel, makes it first responder,
-    /// and places the caret at the end of its current text.
-    public func focusActiveTextField() {
+    /// Finds the active editable `NSTextField` inside the panel (preferring `identifier` when provided),
+    /// makes it first responder, and places the caret at the end of its current text.
+    public func focusActiveTextField(preferring identifier: NSUserInterfaceItemIdentifier? = nil) {
         guard isVisible, let root = contentView else { return }
-        guard let field = Self.findEditableTextField(in: root) else { return }
+        let preferred = identifier.flatMap { Self.findEditableTextField(in: root, matching: $0) }
+        guard let field = preferred ?? Self.findEditableTextField(in: root, matching: nil) else { return }
 
         if field.currentEditor() == nil || (firstResponder as? NSTextView)?.delegate !== field {
             makeFirstResponder(field)
@@ -126,15 +127,19 @@ public final class LauncherPanel: NSPanel {
         }
     }
 
-    private static func findEditableTextField(in view: NSView) -> NSTextField? {
+    private static func findEditableTextField(
+        in view: NSView,
+        matching identifier: NSUserInterfaceItemIdentifier?
+    ) -> NSTextField? {
         if let field = view as? NSTextField,
            field.isEditable,
            !field.isHidden,
-           field.alphaValue > 0.01 {
+           field.alphaValue > 0.01,
+           (identifier == nil || field.identifier == identifier) {
             return field
         }
         for subview in view.subviews {
-            if let match = findEditableTextField(in: subview) {
+            if let match = findEditableTextField(in: subview, matching: identifier) {
                 return match
             }
         }

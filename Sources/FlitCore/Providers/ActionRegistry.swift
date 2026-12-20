@@ -147,22 +147,33 @@ public final class ActionRegistry: Sendable {
             seenIDs.reserveCapacity(preparedActions.count + 8)
 
             for item in preparedActions {
+                // Intentionally ignore subtitle in stage-1 action matching so descriptions like
+                // Caffeinate's "Prevent system sleep" never pollute app queries such as "system s".
                 guard let best = FuzzyMatcher.matchBest(
                     preparedQuery: preparedQuery,
                     title: item.titleEntry,
                     aliases: item.aliasEntries,
-                    subtitle: item.subtitleEntry
+                    subtitle: nil
                 ) else {
                     continue
                 }
                 let frecency = frecencyScores[item.frecencyKey] ?? 0
-                // Give strong exact/prefix registered actions (open, emoji, clip, caff, sleep, settings)
-                // a gentle edge over weak app substring matches, while letting strong direct app matches
-                // outrank weak action subsequence matches.
-                let isStrongActionMatch = (best.matchedTitle || best.matchedAlias != nil)
-                    && (best.result.isExact || best.result.isPrefix)
-                let actionTierBonus = isStrongActionMatch ? 120.0 : 0.0
-                let totalScore = best.result.score + actionTierBonus + frecency * 0.45 + Double(item.action.basePriority) * 0.25
+                // Only award tier bonus to exact/prefix title matches or exact alias matches;
+                // penalize partial alias matches (e.g. "sy" -> "symbol") so direct app title
+                // prefixes (e.g. "System Settings", "Safari", "Slack") always rank ahead.
+                let isPartialAliasMatch = best.matchedAlias != nil && !best.result.isExact
+                let isStrongActionMatch = (best.matchedTitle && (best.result.isExact || best.result.isPrefix))
+                    || (best.matchedAlias != nil && best.result.isExact)
+                let actionTierBonus: Double
+                let priorityBonus: Double
+                if isPartialAliasMatch {
+                    actionTierBonus = -90.0
+                    priorityBonus = 0.0
+                } else {
+                    actionTierBonus = isStrongActionMatch ? 120.0 : 0.0
+                    priorityBonus = Double(item.action.basePriority) * 0.25
+                }
+                let totalScore = best.result.score + actionTierBonus + frecency * 0.45 + priorityBonus
                 matches.append(
                     ActionMatch(
                         action: item.action,
@@ -177,6 +188,14 @@ public final class ActionRegistry: Sendable {
             // Merge synchronous direct actions (calculator, direct app launches, etc.).
             let directLimit = limit ?? 12
             if directLimit > 0 {
+                // Support "open <query>" omnibox phrase (e.g. "open system settings" -> System Settings #1).
+                let openPrefixRemainder: String? = {
+                    let raw = preparedQuery.raw
+                    guard raw.lowercased().hasPrefix("open ") else { return nil }
+                    let rem = raw.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return rem.isEmpty ? nil : rem
+                }()
+
                 for provider in providers {
                     let providerID = provider.id
                     let direct = provider.directActions(for: preparedQuery.raw, limit: directLimit)
@@ -194,6 +213,28 @@ public final class ActionRegistry: Sendable {
                             matches.append(normalized)
                         } else if let idx = matches.firstIndex(where: { $0.id == action.id }), adjustedScore > matches[idx].score {
                             matches[idx] = normalized
+                        }
+                    }
+
+                    if let remainder = openPrefixRemainder {
+                        let boostedDirect = provider.directActions(for: remainder, limit: directLimit)
+                        for match in boostedDirect {
+                            let action = match.action.withProviderID(providerID)
+                            let frecency = action.kind == .calculator ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
+                            let boostedScore = action.kind == .calculator
+                                ? max(match.score, 10_000.0)
+                                : (match.score + 320.0 + frecency * 0.45)
+                            let normalized = ActionMatch(
+                                action: action,
+                                score: boostedScore,
+                                matchedRanges: match.matchedRanges,
+                                matchedAlias: match.matchedAlias
+                            )
+                            if seenIDs.insert(action.id).inserted {
+                                matches.append(normalized)
+                            } else if let idx = matches.firstIndex(where: { $0.id == action.id }), boostedScore > matches[idx].score {
+                                matches[idx] = normalized
+                            }
                         }
                     }
                 }
@@ -219,6 +260,12 @@ public final class ActionRegistry: Sendable {
             return Array(matches.prefix(limit))
         }
         return matches
+    }
+
+    /// Synchronously retrieves cached targets when the owning provider supports `targetsSync`.
+    public func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
+        guard let provider = provider(for: action) else { return nil }
+        return provider.targetsSync(for: action, query: query)
     }
 
     /// Loads candidate targets from the provider owning `action`.

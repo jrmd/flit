@@ -272,4 +272,77 @@ struct AppIndexProviderTests {
             }
         }
     }
+
+    @Test("System Settings ranks #1 across prefixes/typos/omnibox, helpers are ignored, and sync target filtering updates immediately")
+    @MainActor
+    func systemSettingsRankingAndSyncTargets() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-sysset-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        _ = try makeDummyAppBundle(name: "System Settings", in: tempDir)
+        _ = try makeDummyAppBundle(name: "Antigravity Helper", in: tempDir)
+        _ = try makeDummyAppBundle(name: "Helium Helper", in: tempDir)
+        _ = try makeDummyAppBundle(name: "Safari", in: tempDir)
+
+        // Start with autoRefreshOnInit: true to verify concurrent refreshIndex() awaits the active scan cleanly.
+        let appIndex = AppIndexProvider(
+            appDirectories: [tempDir],
+            userDirectories: [],
+            includeRunningApps: false,
+            autoRefreshOnInit: true,
+            enableLiveWatching: false
+        )
+        await appIndex.refreshIndex()
+
+        let indexedNames = await appIndex.indexedApps().map(\.name)
+        #expect(indexedNames.contains("System Settings"))
+        #expect(!indexedNames.contains("Antigravity Helper"))
+        #expect(!indexedNames.contains("Helium Helper"))
+
+        let emojiCatalog = EmojiCatalog(recentsFileURL: nil, autoSave: false)
+        let caffeinate = CaffeinateService()
+        let systemCommands = SystemCommandProvider()
+        let registry = ActionRegistry(providers: [appIndex, emojiCatalog, caffeinate, systemCommands])
+
+        let openAction = appIndex.actions()[0]
+        let systemQueries = ["sy", "sys", "syst", "system", "system s", "system settings", "sys set", "system setings"]
+
+        for q in systemQueries {
+            let openTargets = appIndex.targetsSync(for: openAction, query: q)
+            #expect(openTargets != nil, "Expected sync targets for '\(q)'")
+            #expect(openTargets?.first?.title == "System Settings", "Expected System Settings #1 in Open for '\(q)', got \(openTargets?.first?.title ?? "nil")")
+
+            let omni = registry.matchActions(query: q)
+            #expect(omni.first?.action.title == "System Settings", "Expected System Settings #1 in omnibox for '\(q)', got \(omni.first?.action.title ?? "nil")")
+        }
+
+        // "open system settings" omnibox phrase resolves System Settings #1.
+        let openPhrase = registry.matchActions(query: "open system settings")
+        #expect(openPhrase.first?.action.title == "System Settings")
+
+        // "s" / "sy" must NOT let Emoji (alias "symbol") beat System Settings or Sleep.
+        for q in ["s", "sy"] {
+            let omni = registry.matchActions(query: q)
+            if let emojiIdx = omni.firstIndex(where: { $0.action.id == "emoji" }),
+               let sysIdx = omni.firstIndex(where: { $0.action.title == "System Settings" }) {
+                #expect(sysIdx < emojiIdx, "Emoji beat System Settings on '\(q)'")
+            }
+        }
+
+        // "system s" must NOT match Caffeinate (whose subtitle contains "Prevent system sleep").
+        let systemS = registry.matchActions(query: "system s")
+        #expect(!systemS.contains(where: { $0.action.id == "caffeinate" }))
+
+        // LauncherViewModel updates targetMatches synchronously on targetQuery change via targetsSync (zero sleep).
+        let frecencyDir = tempDir.appendingPathComponent("frecency", isDirectory: true)
+        let frecency = FrecencyStore(fileURL: frecencyDir.appendingPathComponent("frecency.json"), autoSave: false)
+        let vm = LauncherViewModel(registry: registry, frecency: frecency)
+        vm.lockAction(openAction)
+        vm.targetQuery = "sys set"
+        #expect(vm.targetMatches.first?.title == "System Settings")
+        vm.targetQuery = "saf"
+        #expect(vm.targetMatches.first?.title == "Safari")
+    }
 }

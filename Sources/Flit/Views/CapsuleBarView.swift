@@ -106,11 +106,15 @@ extension Color {
 
 /// Native AppKit single-line text field for rock-solid cursor focus in a non-activating `NSPanel`.
 public struct FlitTextField: NSViewRepresentable {
+    public static let actionFieldIdentifier = NSUserInterfaceItemIdentifier("flit.actionField")
+    public static let targetFieldIdentifier = NSUserInterfaceItemIdentifier("flit.targetField")
+
     @Binding var text: String
     var placeholder: String
     var textColor: Color
     var placeholderColor: Color
     var font: NSFont
+    var identifier: NSUserInterfaceItemIdentifier
     var focusRequestID: UInt64
 
     public init(
@@ -119,6 +123,7 @@ public struct FlitTextField: NSViewRepresentable {
         textColor: Color,
         placeholderColor: Color,
         font: NSFont = .systemFont(ofSize: 14, weight: .medium),
+        identifier: NSUserInterfaceItemIdentifier,
         focusRequestID: UInt64 = 0
     ) {
         self._text = text
@@ -126,6 +131,7 @@ public struct FlitTextField: NSViewRepresentable {
         self.textColor = textColor
         self.placeholderColor = placeholderColor
         self.font = font
+        self.identifier = identifier
         self.focusRequestID = focusRequestID
     }
 
@@ -135,6 +141,7 @@ public struct FlitTextField: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> NSTextField {
         let field = FlitNSTextField(frame: .zero)
+        field.identifier = identifier
         field.delegate = context.coordinator
         field.isEditable = true
         field.isSelectable = true
@@ -293,11 +300,9 @@ public struct CapsuleBarView: View {
                     activeOrReadyTargetPill(action: lockedAction, palette: palette)
                         .frame(maxWidth: .infinity)
                 }
-                .transition(.opacity)
             } else {
                 activeActionPill(palette: palette)
                     .frame(maxWidth: .infinity)
-                    .transition(.opacity)
             }
         }
         .padding(FlitMetrics.capsulePadding)
@@ -353,6 +358,7 @@ public struct CapsuleBarView: View {
                     textColor: palette.inkPrimary,
                     placeholderColor: palette.inkMuted,
                     font: .systemFont(ofSize: 14, weight: .medium),
+                    identifier: FlitTextField.actionFieldIdentifier,
                     focusRequestID: focusRequestID
                 )
                 .frame(height: 22)
@@ -470,6 +476,7 @@ public struct CapsuleBarView: View {
                         textColor: palette.inkPrimary,
                         placeholderColor: palette.inkMuted,
                         font: .systemFont(ofSize: 14, weight: .medium),
+                        identifier: FlitTextField.targetFieldIdentifier,
                         focusRequestID: focusRequestID
                     )
                     .frame(height: 22)

@@ -512,6 +512,14 @@ public final class LauncherViewModel {
         targetQueryGeneration &+= 1
         let generation = targetQueryGeneration
         let query = targetQuery
+
+        if let syncItems = registry.targetsSync(for: action, query: query) {
+            targetMatches = rankTargets(syncItems, actionID: action.id, query: query)
+            isLoadingTargets = false
+            clampSelectedTargetIndex()
+            return
+        }
+
         isLoadingTargets = true
 
         let items = await registry.targets(for: action, query: query)
@@ -519,12 +527,7 @@ public final class LauncherViewModel {
 
         targetMatches = rankTargets(items, actionID: action.id, query: query)
         isLoadingTargets = false
-        let count = visibleTargetMatches.count
-        if count == 0 {
-            selectedIndex = 0
-        } else if selectedIndex >= count {
-            selectedIndex = 0
-        }
+        clampSelectedTargetIndex()
     }
 
     // MARK: - Execution
@@ -610,6 +613,15 @@ public final class LauncherViewModel {
         guard let action = selectedAction, action.requiresTarget else { return }
         targetQueryGeneration &+= 1
         let generation = targetQueryGeneration
+
+        // Synchronous fast path eliminates 1-frame stale results when providers have cached snapshots.
+        if let syncItems = registry.targetsSync(for: action, query: query) {
+            targetMatches = rankTargets(syncItems, actionID: action.id, query: query)
+            isLoadingTargets = false
+            selectedIndex = 0
+            return
+        }
+
         isLoadingTargets = true
 
         targetLoadTask = Task { [weak self] in

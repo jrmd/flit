@@ -20,7 +20,7 @@ struct FuzzyMatcherTests {
     @Test("Non-matching queries and overly long queries return nil")
     func nonMatch() {
         #expect(FuzzyMatcher.match(query: "xyz", in: "Safari") == nil)
-        #expect(FuzzyMatcher.match(query: "safarii", in: "Safari") == nil)
+        #expect(FuzzyMatcher.match(query: "safariii", in: "Safari") == nil) // edit distance 2 > 1-typo tolerance
         #expect(FuzzyMatcher.match(query: "a", in: "") == nil)
         #expect(FuzzyMatcher.match(query: "fa", in: "Finder") == nil)
     }
@@ -227,5 +227,65 @@ struct FuzzyMatcherTests {
         let thresholdMs = 1.0
         #endif
         #expect(avgMs < thresholdMs, "ActionRegistry.matchActions avg took \(avgMs)ms (limit: \(thresholdMs)ms)")
+    }
+
+    @Test("Multi-token matching supports in-order and out-of-order words with merged ranges")
+    func multiTokenMatching() {
+        let inOrder = FuzzyMatcher.match(query: "sys set", in: "System Settings")
+        let outOfOrder = FuzzyMatcher.match(query: "set sys", in: "System Settings")
+        let exactMulti = FuzzyMatcher.match(query: "system settings", in: "System Settings")
+
+        #expect(inOrder != nil)
+        #expect(outOfOrder != nil)
+        #expect(exactMulti != nil)
+        #expect(exactMulti!.isExact == true)
+        #expect(exactMulti!.score > inOrder!.score)
+        #expect(inOrder!.score > outOfOrder!.score)
+
+        let slices = inOrder!.matchedRanges.compactMap { $0.stringIndexRange(in: "System Settings").map { String("System Settings"[$0]) } }
+        #expect(slices == ["Sys", "Set"])
+    }
+
+    @Test("1-typo Damerau-Levenshtein fallback rescues typos below strict matches in <1ms")
+    func typoToleranceAndLatency() {
+        let typoWhole = FuzzyMatcher.match(query: "systm", in: "System")
+        let typoMulti = FuzzyMatcher.match(query: "system setings", in: "System Settings")
+        let typoApp = FuzzyMatcher.match(query: "antigrvity", in: "Antigravity")
+        let exact = FuzzyMatcher.match(query: "system", in: "System")
+        let tooFar = FuzzyMatcher.match(query: "xqzwp", in: "System")
+
+        #expect(typoWhole != nil)
+        #expect(typoMulti != nil)
+        #expect(typoApp != nil)
+        #expect(exact != nil)
+        #expect(tooFar == nil)
+        #expect(exact!.score > typoWhole!.score)
+
+        // Latency sanity check across multi-token + typo queries over 300 prepared entries.
+        let corpus: [PreparedSearchEntry] = (0..<300).map { i in
+            PreparedSearchEntry(i == 42 ? "System Settings" : "Application Tool Utility \(i)")
+        }
+        let queries = ["sys set", "set sys", "system setings", "systm", "antigrvity", "aplcation"].map(FuzzyMatcher.prepareQuery)
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        var hits = 0
+        for q in queries {
+            for entry in corpus where FuzzyMatcher.match(preparedQuery: q, in: entry) != nil {
+                hits += 1
+            }
+        }
+        let elapsed = start.duration(to: clock.now)
+        let totalMs = Double(elapsed.components.seconds) * 1_000.0
+            + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
+        let avgMs = totalMs / Double(queries.count)
+
+        #expect(hits > 0)
+        #if DEBUG
+        let thresholdMs = 15.0
+        #else
+        let thresholdMs = 1.0
+        #endif
+        #expect(avgMs < thresholdMs, "Multi-token/typo avg query took \(avgMs)ms (limit: \(thresholdMs)ms)")
     }
 }

@@ -177,6 +177,10 @@ public protocol ActionProvider: Sendable {
     /// Candidate targets for the given action and live target query string.
     func targets(for action: FlitAction, query: String) async -> [TargetItem]
 
+    /// Optional synchronous fast path returning cached in-memory targets on the same keystroke frame
+    /// (<0.5ms, zero disk I/O). Return `nil` when targets are not yet loaded or require async work.
+    func targetsSync(for action: FlitAction, query: String) -> [TargetItem]?
+
     /// Synchronous direct action matches surfaced straight in stage 1 (e.g. calculator results
     /// or direct app launches). Implementations must be fast (<0.5ms) with zero disk I/O.
     func directActions(for query: String, limit: Int) -> [ActionMatch]
@@ -187,6 +191,10 @@ public protocol ActionProvider: Sendable {
 
 public extension ActionProvider {
     var id: String { String(describing: Self.self) }
+
+    func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
+        nil
+    }
 
     func directActions(for query: String, limit: Int) -> [ActionMatch] {
         []

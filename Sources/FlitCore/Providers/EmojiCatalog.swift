@@ -295,12 +295,16 @@ public final class EmojiCatalog: ActionProvider, Sendable {
         ]
     }
 
-    public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+    public func targetsSync(for action: FlitAction, query: String) -> [TargetItem]? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         // Return the full catalog when browsing with an empty query so rich EmojiGridView
         // category tabs never miss entries located later in the catalog.
         let limit = trimmed.isEmpty ? entries.count : 200
         return search(query: query, category: .all, limit: limit)
+    }
+
+    public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+        targetsSync(for: action, query: query) ?? []
     }
 
     public func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {
