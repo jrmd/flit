@@ -351,6 +351,7 @@ final class FlitLauncherController {
     let clipboardStore: ClipboardStore
     let calculatorProvider: CalculatorProvider
     let currencyConverter: CurrencyConverterProvider
+    let timeZoneConverter: TimeZoneConverterProvider
     let settingsActionProvider: SettingsActionProvider
 
     let panelVisibility = FlitPanelVisibility(isVisible: false)
@@ -365,11 +366,13 @@ final class FlitLauncherController {
         let clipboardStore = ClipboardStore()
         let calculatorProvider = CalculatorProvider()
         let currencyConverter = CurrencyConverterProvider()
+        let timeZoneConverter = TimeZoneConverterProvider()
         let settingsActionProvider = SettingsActionProvider()
 
         let registry = ActionRegistry(providers: [
             calculatorProvider,
             currencyConverter,
+            timeZoneConverter,
             appIndex,
             finderContext,
             systemCommands,
@@ -390,6 +393,7 @@ final class FlitLauncherController {
         self.clipboardStore = clipboardStore
         self.calculatorProvider = calculatorProvider
         self.currencyConverter = currencyConverter
+        self.timeZoneConverter = timeZoneConverter
         self.settingsActionProvider = settingsActionProvider
 
         self.registry = registry

@@ -23,6 +23,7 @@ public enum ActionKind: String, Sendable, Codable, Hashable, CaseIterable {
     case clipboard
     case calculator
     case currency
+    case timeZone
     case custom
 }
 

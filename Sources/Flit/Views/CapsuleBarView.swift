@@ -365,7 +365,7 @@ public struct CapsuleBarView: View {
 
                 if !viewModel.actionQuery.isEmpty,
                    let match = viewModel.highlightedActionMatch {
-                    if match.action.kind == .calculator || match.action.kind == .currency {
+                    if match.action.kind == .calculator || match.action.kind == .currency || match.action.kind == .timeZone {
                         Text(match.action.title)
                             .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkPrimary)

@@ -681,6 +681,7 @@ public struct SettingsView: View {
             ("antigravity", "Direct app launch"),
             ("240*12", "Inline calculator"),
             ("100 usd to gbp", "Convert currencies live"),
+            ("3pm pst", "Convert time to local time"),
             ("emoji", "Emoji picker"),
             ("clip", "Clipboard history"),
             ("caffeinate", "Keep Mac awake"),
