@@ -1,7 +1,8 @@
 import FlitCore
 import SwiftUI
 
-/// Compact 4-row Tuna-style dropdown matching `components/target-dropdown.elyx` and `target-row.elyx`.
+/// Compact 4-row-tall scrollable Tuna-style dropdown matching `components/target-dropdown.elyx`
+/// and `target-row.elyx`. Shows up to 4 visible rows at a time while smoothly scrolling all matches.
 public struct CompactDropdownView: View {
     @Environment(\.colorScheme) private var colorScheme
     public let width: CGFloat
@@ -21,22 +22,50 @@ public struct CompactDropdownView: View {
         self.onSelectRow = onSelectRow
     }
 
+    private var viewportHeight: CGFloat {
+        let visibleCount = max(1, min(rows.count, FlitMetrics.maxCompactRows))
+        return CGFloat(visibleCount) * FlitMetrics.rowHeight
+            + CGFloat(max(0, visibleCount - 1)) * FlitMetrics.dropdownRowGap
+            + 2 // Keeps active row 1pt border unclipped at top/bottom edges
+    }
+
     public var body: some View {
         let palette = FlitPalette.forScheme(colorScheme)
 
-        VStack(alignment: .leading, spacing: FlitMetrics.dropdownRowGap) {
+        Group {
             if rows.isEmpty {
                 emptyRow(palette: palette)
             } else {
-                ForEach(Array(rows.prefix(FlitMetrics.maxCompactRows).enumerated()), id: \.element.id) { index, row in
-                    CompactDropdownRowView(
-                        row: row,
-                        isActive: index == selectedIndex,
-                        palette: palette
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: FlitMetrics.rowRadius, style: .continuous))
-                    .onTapGesture {
-                        onSelectRow(index)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: FlitMetrics.dropdownRowGap) {
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                                CompactDropdownRowView(
+                                    row: row,
+                                    isActive: index == selectedIndex,
+                                    palette: palette
+                                )
+                                .id(index)
+                                .contentShape(RoundedRectangle(cornerRadius: FlitMetrics.rowRadius, style: .continuous))
+                                .onTapGesture {
+                                    onSelectRow(index)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                    .scrollIndicators(rows.count > FlitMetrics.maxCompactRows ? .automatic : .hidden)
+                    .frame(height: viewportHeight)
+                    .onChange(of: selectedIndex) { _, newIndex in
+                        guard rows.indices.contains(newIndex) else { return }
+                        withAnimation(.easeOut(duration: 0.08)) {
+                            proxy.scrollTo(newIndex)
+                        }
+                    }
+                    .onAppear {
+                        if rows.indices.contains(selectedIndex) {
+                            proxy.scrollTo(selectedIndex)
+                        }
                     }
                 }
             }

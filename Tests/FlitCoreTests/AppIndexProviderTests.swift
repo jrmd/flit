@@ -185,4 +185,70 @@ struct AppIndexProviderTests {
         #endif
         #expect(avgMs < thresholdMs, "directActions avg took \(avgMs)ms (limit: \(thresholdMs)ms)")
     }
+
+    @Test("Empty-query ordering places non-running user apps before system apps, running apps, and user files")
+    func emptyQueryOrdersUnlaunchedAppsFirst() async throws {
+        let userAppsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-order-apps-\(UUID().uuidString)", isDirectory: true)
+        let userFilesDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-order-files-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: userFilesDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: userAppsDir)
+            try? FileManager.default.removeItem(at: userFilesDir)
+        }
+
+        _ = try makeDummyAppBundle(name: "ZetaCustomApp", in: userAppsDir)
+        let folderURL = userFilesDir.appendingPathComponent("SampleFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        let fileURL = userFilesDir.appendingPathComponent("notes.txt")
+        try "hello".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let systemAppsDir = URL(fileURLWithPath: "/System/Applications", isDirectory: true)
+        let provider = AppIndexProvider(
+            appDirectories: [userAppsDir, systemAppsDir],
+            userDirectories: [userFilesDir],
+            includeRunningApps: true,
+            autoRefreshOnInit: false,
+            enableLiveWatching: false
+        )
+        await provider.refreshIndex()
+
+        let openAction = provider.actions()[0]
+        let targets = await provider.targets(for: openAction, query: "")
+        #expect(!targets.isEmpty)
+
+        // Assign each item to its expected empty-query tier (0 = user non-running, 1 = system non-running, 2 = running, 3 = folder, 4 = file).
+        func tier(of item: TargetItem) -> Int {
+            switch item.payload {
+            case .appURL(let url):
+                if item.kindHint == "Running" { return 2 }
+                return url.path.hasPrefix("/System/") ? 1 : 0
+            case .folderURL:
+                return 3
+            case .fileURL:
+                return 4
+            default:
+                return 5
+            }
+        }
+
+        let tiers = targets.map(tier)
+        #expect(tiers == tiers.sorted(), "Expected monotonic empty-query tier ordering, got non-monotonic tiers")
+
+        // Confirm user non-running app appears at index 0 ahead of system apps, running apps, folder, and file.
+        let userAppIndex = targets.firstIndex(where: { $0.title == "ZetaCustomApp" })
+        let folderIndex = targets.firstIndex(where: { $0.title == "SampleFolder" })
+        let fileIndex = targets.firstIndex(where: { $0.title == "notes.txt" })
+        #expect(userAppIndex == 0)
+        #expect(folderIndex != nil)
+        #expect(fileIndex != nil)
+        if let folderIndex, let fileIndex {
+            #expect(folderIndex < fileIndex)
+        }
+        if let firstRunning = targets.firstIndex(where: { $0.kindHint == "Running" }), let folderIndex {
+            #expect(firstRunning < folderIndex)
+        }
+    }
 }

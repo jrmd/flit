@@ -62,6 +62,8 @@ public final class LauncherViewModel {
     public private(set) var targetMatches: [TargetItem] = []
 
     public var presentationMode: PrototypePresentationMode = .compact
+    public var openPrototypeMode: OpenPrototypeMode = .smartCompact
+    public var openTargetFilter: OpenTargetFilter = .notRunning
     public var emojiCategoryFilter: EmojiCategory = .all
 
     public var previousFrontmostApp: NSRunningApplication?
@@ -133,13 +135,42 @@ public final class LauncherViewModel {
         activePrototypeKind != nil ? presentationMode : .compact
     }
 
+    /// True when the dual-pill capsule is currently locked onto the primary `Open` action.
+    public var isOpenActionActive: Bool {
+        isDualPill && selectedAction?.id == "open"
+    }
+
     /// Top `maxDropdownRows` action matches displayed in the compact dropdown.
     public var visibleActionMatches: [ActionMatch] {
         Array(actionMatches.prefix(maxDropdownRows))
     }
 
-    /// Target matches after applying `emojiCategoryFilter` (when viewing emoji targets).
+    /// Target matches after applying `emojiCategoryFilter` (for Emoji) or `openTargetFilter`
+    /// (for `Open` in `.expandedList` / `.appGrid` modes while the search query is empty).
     public var filteredTargetMatches: [TargetItem] {
+        if isOpenActionActive,
+           openPrototypeMode != .smartCompact,
+           targetQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+            switch openTargetFilter {
+            case .notRunning:
+                return targetMatches.filter { item in
+                    guard case .appURL = item.payload else { return false }
+                    return item.kindHint != "Running"
+                }
+            case .running:
+                return targetMatches.filter { $0.kindHint == "Running" }
+            case .files:
+                return targetMatches.filter { item in
+                    switch item.payload {
+                    case .fileURL, .folderURL: true
+                    default: false
+                    }
+                }
+            case .all:
+                return targetMatches
+            }
+        }
+
         guard selectedAction?.supportsRichPrototype == .emoji, emojiCategoryFilter != .all else {
             return targetMatches
         }
@@ -153,13 +184,10 @@ public final class LauncherViewModel {
         }
     }
 
-    /// Visible target items: capped to 4 rows in `.compact` mode, full list in `.rich` mode.
+    /// Visible target items returned without a hard 4-item cap so compact dropdowns can scroll smoothly
+    /// while `visibleActionMatches` stays capped to `maxDropdownRows`.
     public var visibleTargetMatches: [TargetItem] {
-        let filtered = filteredTargetMatches
-        if effectivePresentationMode == .rich {
-            return filtered
-        }
-        return Array(filtered.prefix(maxDropdownRows))
+        filteredTargetMatches
     }
 
     /// Currently highlighted action match when in `.actionMatches` (or best match when in `.idleAction`).
@@ -342,21 +370,43 @@ public final class LauncherViewModel {
         }
     }
 
-    /// Handles `Command+G`: toggles between `.compact` (4-row Tuna dropdown) and `.rich` prototype mode.
+    /// Handles `Command+G`: cycles `openPrototypeMode` when `Open` is active,
+    /// otherwise toggles between `.compact` (4-row Tuna dropdown) and `.rich` prototype mode.
     public func togglePresentationMode() {
-        presentationMode = presentationMode.toggled
-        let count = visibleTargetMatches.count
-        if count == 0 {
-            selectedIndex = 0
-        } else if selectedIndex >= count {
-            selectedIndex = count - 1
+        if isOpenActionActive {
+            cycleOpenPrototypeMode()
+            return
         }
+        presentationMode = presentationMode.toggled
+        clampSelectedTargetIndex()
+    }
+
+    /// Cycles the `Open` action presentation mode (`.smartCompact` -> `.expandedList` -> `.appGrid`).
+    public func cycleOpenPrototypeMode() {
+        setOpenPrototypeMode(openPrototypeMode.next)
+    }
+
+    /// Sets the `Open` action presentation mode explicitly and clamps `selectedIndex`.
+    public func setOpenPrototypeMode(_ mode: OpenPrototypeMode) {
+        guard openPrototypeMode != mode else { return }
+        openPrototypeMode = mode
+        clampSelectedTargetIndex()
+    }
+
+    /// Sets the empty-query filter pill for `Open` expanded/grid views and resets `selectedIndex` to 0.
+    public func setOpenTargetFilter(_ filter: OpenTargetFilter) {
+        openTargetFilter = filter
+        selectedIndex = 0
     }
 
     /// Sets a specific presentation mode explicitly.
     public func setPresentationMode(_ mode: PrototypePresentationMode) {
         guard presentationMode != mode else { return }
         presentationMode = mode
+        clampSelectedTargetIndex()
+    }
+
+    private func clampSelectedTargetIndex() {
         let count = visibleTargetMatches.count
         if count == 0 {
             selectedIndex = 0
@@ -438,6 +488,7 @@ public final class LauncherViewModel {
         selectedAction = action
         selectedTarget = nil
         selectedIndex = 0
+        openTargetFilter = .notRunning
         emojiCategoryFilter = .all
         presentationMode = action.supportsRichPrototype != nil ? defaultPresentationMode : .compact
 

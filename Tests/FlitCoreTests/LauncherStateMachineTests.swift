@@ -193,7 +193,7 @@ struct LauncherStateMachineTests {
         #expect(vm.selectedAction?.id == "open")
 
         await vm.reloadTargetsNow()
-        #expect(vm.visibleTargetMatches.count == 4) // Compact cap
+        #expect(vm.visibleTargetMatches.count == 5) // Scrollable target list (no 4-item cap)
 
         vm.moveSelectionDown()
         #expect(vm.selectedIndex == 1)
@@ -381,7 +381,7 @@ struct LauncherStateMachineTests {
 
         #expect(vm.activePrototypeKind == .emoji)
         #expect(vm.effectivePresentationMode == .compact)
-        #expect(vm.visibleTargetMatches.count == 4)
+        #expect(vm.visibleTargetMatches.count == 5) // Scrollable compact dropdown
 
         vm.togglePresentationMode()
         #expect(vm.presentationMode == .rich)
@@ -397,6 +397,70 @@ struct LauncherStateMachineTests {
         #expect(vm.presentationMode == .compact)
         #expect(vm.effectivePresentationMode == .compact)
         #expect(vm.visibleTargetMatches.count == 3)
+    }
+
+    @Test("Open action cycles OpenPrototypeMode on Cmd+G and filters targets by OpenTargetFilter on empty query")
+    @MainActor
+    func openPrototypeModeAndFilters() async {
+        final class OpenFilterProvider: ActionProvider, Sendable {
+            let id = "open-filter-provider"
+            func actions() -> [FlitAction] { [RecordingProvider.openAction] }
+            func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+                let all: [TargetItem] = [
+                    TargetItem(id: "app-unlaunched", title: "Figma", subtitle: "/Applications", kindHint: "App", icon: .sfSymbol(name: "app"), payload: .appURL(URL(fileURLWithPath: "/Applications/Figma.app"))),
+                    TargetItem(id: "app-running", title: "Safari", subtitle: "/Applications", kindHint: "Running", icon: .sfSymbol(name: "safari"), payload: .appURL(URL(fileURLWithPath: "/Applications/Safari.app"))),
+                    TargetItem(id: "file-doc", title: "Notes.md", subtitle: "Documents", kindHint: "File", icon: .sfSymbol(name: "doc"), payload: .fileURL(URL(fileURLWithPath: "/tmp/Notes.md"))),
+                    TargetItem(id: "dir-desk", title: "Projects", subtitle: "Desktop", kindHint: "Folder", icon: .sfSymbol(name: "folder"), payload: .folderURL(URL(fileURLWithPath: "/tmp/Projects"))),
+                ]
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return all }
+                return all.filter { $0.title.localizedCaseInsensitiveContains(trimmed) }
+            }
+            func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {
+                .success("Opened")
+            }
+        }
+
+        let registry = ActionRegistry(providers: [OpenFilterProvider()])
+        let (frecency, tempDir) = makeTempFrecencyStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let vm = LauncherViewModel(registry: registry, frecency: frecency)
+        vm.lockAction(RecordingProvider.openAction)
+        await vm.reloadTargetsNow()
+
+        #expect(vm.isOpenActionActive == true)
+        #expect(vm.openPrototypeMode == .smartCompact)
+        #expect(vm.openTargetFilter == .notRunning)
+        // In .smartCompact, all targets remain visible & scrollable.
+        #expect(vm.visibleTargetMatches.count == 4)
+
+        // Cmd+G cycles .smartCompact -> .expandedList -> .appGrid -> .smartCompact.
+        vm.togglePresentationMode()
+        #expect(vm.openPrototypeMode == .expandedList)
+        // Empty query + .expandedList applies .notRunning filter.
+        #expect(vm.visibleTargetMatches.map(\.id) == ["app-unlaunched"])
+
+        vm.setOpenTargetFilter(.running)
+        #expect(vm.visibleTargetMatches.map(\.id) == ["app-running"])
+
+        vm.setOpenTargetFilter(.files)
+        #expect(vm.visibleTargetMatches.map(\.id) == ["file-doc", "dir-desk"])
+
+        vm.setOpenTargetFilter(.all)
+        #expect(vm.visibleTargetMatches.count == 4)
+
+        // Non-empty query bypasses openTargetFilter so any matching app/file is always found.
+        vm.setOpenTargetFilter(.notRunning)
+        vm.targetQuery = "Safari"
+        await vm.reloadTargetsNow()
+        #expect(vm.visibleTargetMatches.map(\.id) == ["app-running"])
+
+        // Cycle through .appGrid back to .smartCompact.
+        vm.togglePresentationMode()
+        #expect(vm.openPrototypeMode == .appGrid)
+        vm.togglePresentationMode()
+        #expect(vm.openPrototypeMode == .smartCompact)
     }
 
     @Test("Standalone action skips targetFilter and enters readyToRun, executing cleanly on Return")

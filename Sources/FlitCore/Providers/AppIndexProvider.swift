@@ -77,11 +77,9 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             case .app:
                 icon = .appBundle(path: entry.path)
                 payload = .appURL(entry.url)
-                emptyScore = entry.isRunning ? 200 : 120
-                if entry.subtitle == "/Applications" {
-                    emptyScore += 15
-                }
-                boost = entry.isRunning ? 35 : 22
+                emptyScore = AppIndexProvider.emptyQueryScore(for: entry)
+                // Keep non-empty fuzzy search driven by fuzzy match score, with a light running-app tiebreaker.
+                boost = entry.isRunning ? 12 : 8
                 directAction = FlitAction(
                     id: "direct-app:\(entry.url.path)",
                     title: entry.name,
@@ -98,13 +96,13 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             case .folder:
                 icon = .filePath(entry.path)
                 payload = .folderURL(entry.url)
-                emptyScore = 40
+                emptyScore = AppIndexProvider.emptyQueryScore(for: entry)
                 boost = 4
                 directAction = nil
             case .file:
                 icon = .filePath(entry.path)
                 payload = .fileURL(entry.url)
-                emptyScore = 10
+                emptyScore = AppIndexProvider.emptyQueryScore(for: entry)
                 boost = -10
                 directAction = nil
             }
@@ -270,7 +268,8 @@ public final class AppIndexProvider: ActionProvider, Sendable {
     public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
         guard action.id == Self.openActionID else { return [] }
         await ensureInitialIndex()
-        return searchSnapshot(query: query, includeUserItems: true, limit: 60)
+        let isEmptyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return searchSnapshot(query: query, includeUserItems: true, limit: isEmptyQuery ? nil : 60)
     }
 
     public func directActions(for query: String, limit: Int) -> [ActionMatch] {
@@ -397,8 +396,8 @@ public final class AppIndexProvider: ActionProvider, Sendable {
                 let builtAppRecords = scannedApps.map(SearchRecord.init(entry:))
                 let builtUserRecords = scannedUserItems.map(SearchRecord.init(entry:))
 
-                let sortedApps = Self.sortEmptyTargets(from: builtAppRecords, limit: 60)
-                let sortedAll = Self.sortEmptyTargets(from: builtAppRecords + builtUserRecords, limit: 60)
+                let sortedApps = Self.sortEmptyTargets(from: builtAppRecords, limit: nil)
+                let sortedAll = Self.sortEmptyTargets(from: builtAppRecords + builtUserRecords, limit: nil)
                 return (builtAppRecords, builtUserRecords, sortedAll, sortedApps)
             }.value
 
@@ -654,7 +653,24 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         return candidates
     }
 
-    private static func sortEmptyTargets(from records: [SearchRecord], limit: Int) -> [TargetItem] {
+    private static func emptyQueryScore(for entry: IndexedEntry) -> Double {
+        switch entry.kind {
+        case .app:
+            if entry.isRunning {
+                return 100
+            }
+            if entry.path.hasPrefix("/System/") {
+                return 200
+            }
+            return 300
+        case .folder:
+            return 40
+        case .file:
+            return 10
+        }
+    }
+
+    private static func sortEmptyTargets(from records: [SearchRecord], limit: Int?) -> [TargetItem] {
         var targets = records.map(\.baseTarget)
         targets.sort { lhs, rhs in
             if lhs.matchScore != rhs.matchScore {
@@ -662,7 +678,7 @@ public final class AppIndexProvider: ActionProvider, Sendable {
             }
             return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
-        if targets.count > limit {
+        if let limit, limit >= 0, targets.count > limit {
             return Array(targets.prefix(limit))
         }
         return targets
@@ -746,8 +762,10 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         }
 
         return byPath.values.sorted { lhs, rhs in
-            if lhs.isRunning != rhs.isRunning {
-                return lhs.isRunning && !rhs.isRunning
+            let lhsScore = emptyQueryScore(for: lhs)
+            let rhsScore = emptyQueryScore(for: rhs)
+            if lhsScore != rhsScore {
+                return lhsScore > rhsScore
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
