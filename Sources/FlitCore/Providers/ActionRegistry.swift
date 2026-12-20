@@ -1,0 +1,240 @@
+import Foundation
+import os
+
+/// Thread-safe registry holding all active `ActionProvider` instances and routing
+/// action matching, target loading, and execution requests.
+public final class ActionRegistry: Sendable {
+    private struct PreparedAction: Sendable {
+        let action: FlitAction
+        let frecencyKey: String
+        let titleEntry: PreparedSearchEntry
+        let aliasEntries: [PreparedSearchEntry]
+        let subtitleEntry: PreparedSearchEntry?
+
+        init(_ action: FlitAction) {
+            self.action = action
+            self.frecencyKey = FrecencyStore.actionKey(action.id)
+            self.titleEntry = PreparedSearchEntry(action.title)
+            self.aliasEntries = action.aliases.map { PreparedSearchEntry($0) }
+            self.subtitleEntry = action.subtitle.flatMap { $0.isEmpty ? nil : PreparedSearchEntry($0) }
+        }
+    }
+
+    private struct Storage: Sendable {
+        var providerOrder: [String] = []
+        var providersByID: [String: any ActionProvider] = [:]
+        var actionsByID: [String: FlitAction] = [:]
+        var preparedByID: [String: PreparedAction] = [:]
+        var actionOrder: [String] = []
+    }
+
+    private let storage: OSAllocatedUnfairLock<Storage>
+
+    public init(providers: [any ActionProvider] = []) {
+        self.storage = OSAllocatedUnfairLock(initialState: Storage())
+        for provider in providers {
+            register(provider)
+        }
+    }
+
+    /// Registers a provider, replacing any existing provider with the same `id`.
+    public func register(_ provider: any ActionProvider) {
+        let providerID = provider.id
+        let actions = provider.actions().map { $0.withProviderID(providerID) }
+
+        storage.withLock { state in
+            if state.providersByID[providerID] == nil {
+                state.providerOrder.append(providerID)
+            } else {
+                // Remove previous actions owned by this provider before adding replacements.
+                let removedIDs = Set(state.actionsByID.values.filter { $0.providerID == providerID }.map(\.id))
+                for id in removedIDs {
+                    state.actionsByID.removeValue(forKey: id)
+                    state.preparedByID.removeValue(forKey: id)
+                }
+                state.actionOrder.removeAll { removedIDs.contains($0) }
+            }
+
+            state.providersByID[providerID] = provider
+            for action in actions {
+                if state.actionsByID[action.id] == nil {
+                    state.actionOrder.append(action.id)
+                }
+                state.actionsByID[action.id] = action
+                state.preparedByID[action.id] = PreparedAction(action)
+            }
+        }
+    }
+
+    /// Unregisters a provider and removes all actions it owned.
+    public func unregister(providerID: String) {
+        storage.withLock { state in
+            state.providersByID.removeValue(forKey: providerID)
+            state.providerOrder.removeAll { $0 == providerID }
+            let removedIDs = Set(state.actionsByID.values.filter { $0.providerID == providerID }.map(\.id))
+            for id in removedIDs {
+                state.actionsByID.removeValue(forKey: id)
+                state.preparedByID.removeValue(forKey: id)
+            }
+            state.actionOrder.removeAll { removedIDs.contains($0) }
+        }
+    }
+
+    public func allProviders() -> [any ActionProvider] {
+        storage.withLock { state in
+            state.providerOrder.compactMap { state.providersByID[$0] }
+        }
+    }
+
+    public func allActions() -> [FlitAction] {
+        storage.withLock { state in
+            state.actionOrder.compactMap { state.actionsByID[$0] }
+        }
+    }
+
+    public func action(id: String) -> FlitAction? {
+        storage.withLock { state in
+            state.actionsByID[id]
+        }
+    }
+
+    public func provider(withID id: String) -> (any ActionProvider)? {
+        storage.withLock { state in
+            state.providersByID[id]
+        }
+    }
+
+    public func provider(for action: FlitAction) -> (any ActionProvider)? {
+        storage.withLock { state in
+            if let direct = state.providersByID[action.providerID] {
+                return direct
+            }
+            if let canonical = state.actionsByID[action.id] {
+                return state.providersByID[canonical.providerID]
+            }
+            return nil
+        }
+    }
+
+    /// Returns fuzzy-matched actions ranked by match score, frecency, and base priority.
+    /// Uses pre-indexed `PreparedSearchEntry` fields for guaranteed sub-millisecond lookups.
+    /// When `query` is non-empty, also merges synchronous `provider.directActions(for:limit:)`
+    /// (such as inline calculator results and direct app launches).
+    public func matchActions(
+        query: String,
+        frecencyScores: [String: Double] = [:],
+        limit: Int? = nil
+    ) -> [ActionMatch] {
+        let (preparedActions, providers): ([PreparedAction], [any ActionProvider]) = storage.withLock { state in
+            (
+                state.actionOrder.compactMap { state.preparedByID[$0] },
+                state.providerOrder.compactMap { state.providersByID[$0] }
+            )
+        }
+        let preparedQuery = FuzzyMatcher.prepareQuery(query)
+
+        var matches: [ActionMatch] = []
+        matches.reserveCapacity(preparedActions.count + 8)
+
+        if preparedQuery.isEmpty {
+            for item in preparedActions {
+                let frecency = frecencyScores[item.frecencyKey] ?? 0
+                let score = frecency + Double(item.action.basePriority)
+                matches.append(ActionMatch(action: item.action, score: score, matchedRanges: [], matchedAlias: nil))
+            }
+        } else {
+            var seenIDs = Set<String>()
+            seenIDs.reserveCapacity(preparedActions.count + 8)
+
+            for item in preparedActions {
+                guard let best = FuzzyMatcher.matchBest(
+                    preparedQuery: preparedQuery,
+                    title: item.titleEntry,
+                    aliases: item.aliasEntries,
+                    subtitle: item.subtitleEntry
+                ) else {
+                    continue
+                }
+                let frecency = frecencyScores[item.frecencyKey] ?? 0
+                // Give strong exact/prefix registered actions (open, emoji, clip, caff, sleep, settings)
+                // a gentle edge over weak app substring matches, while letting strong direct app matches
+                // outrank weak action subsequence matches.
+                let isStrongActionMatch = (best.matchedTitle || best.matchedAlias != nil)
+                    && (best.result.isExact || best.result.isPrefix)
+                let actionTierBonus = isStrongActionMatch ? 120.0 : 0.0
+                let totalScore = best.result.score + actionTierBonus + frecency * 0.45 + Double(item.action.basePriority) * 0.25
+                matches.append(
+                    ActionMatch(
+                        action: item.action,
+                        score: totalScore,
+                        matchedRanges: best.matchedTitle ? best.result.matchedRanges : [],
+                        matchedAlias: best.matchedAlias
+                    )
+                )
+                seenIDs.insert(item.action.id)
+            }
+
+            // Merge synchronous direct actions (calculator, direct app launches, etc.).
+            let directLimit = limit ?? 12
+            if directLimit > 0 {
+                for provider in providers {
+                    let providerID = provider.id
+                    let direct = provider.directActions(for: preparedQuery.raw, limit: directLimit)
+                    for match in direct {
+                        let action = match.action.withProviderID(providerID)
+                        let frecency = action.kind == .calculator ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
+                        let adjustedScore = action.kind == .calculator ? max(match.score, 10_000.0) : (match.score + frecency * 0.45)
+                        let normalized = ActionMatch(
+                            action: action,
+                            score: adjustedScore,
+                            matchedRanges: match.matchedRanges,
+                            matchedAlias: match.matchedAlias
+                        )
+                        if seenIDs.insert(action.id).inserted {
+                            matches.append(normalized)
+                        } else if let idx = matches.firstIndex(where: { $0.id == action.id }), adjustedScore > matches[idx].score {
+                            matches[idx] = normalized
+                        }
+                    }
+                }
+            }
+        }
+
+        matches.sort { lhs, rhs in
+            let lhsCalc = lhs.action.kind == .calculator
+            let rhsCalc = rhs.action.kind == .calculator
+            if lhsCalc != rhsCalc {
+                return lhsCalc
+            }
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            if lhs.action.basePriority != rhs.action.basePriority {
+                return lhs.action.basePriority > rhs.action.basePriority
+            }
+            return lhs.action.title.localizedCaseInsensitiveCompare(rhs.action.title) == .orderedAscending
+        }
+
+        if let limit, limit >= 0, matches.count > limit {
+            return Array(matches.prefix(limit))
+        }
+        return matches
+    }
+
+    /// Loads candidate targets from the provider owning `action`.
+    public func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+        guard let provider = provider(for: action) else { return [] }
+        return await provider.targets(for: action, query: query)
+    }
+
+    /// Dispatches execution directly to the provider owning `action`.
+    public func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {
+        guard let provider = provider(for: action) else {
+            throw FlitActionError.providerNotFound(providerID: action.providerID)
+        }
+        if action.requiresTarget && target == nil {
+            throw FlitActionError.missingTarget(actionTitle: action.title)
+        }
+        return try await provider.execute(action: action, target: target)
+    }
+}
