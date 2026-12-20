@@ -22,6 +22,7 @@ public enum ActionKind: String, Sendable, Codable, Hashable, CaseIterable {
     case emoji
     case clipboard
     case calculator
+    case currency
     case custom
 }
 

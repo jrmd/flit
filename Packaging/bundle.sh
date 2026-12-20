@@ -36,8 +36,9 @@ if [ -d "${ROOT_DIR}/Sources/Flit/Resources" ]; then
     cp "${ROOT_DIR}/Sources/Flit/Resources/"*.png "${RESOURCES_DIR}/" 2>/dev/null || true
 fi
 
-echo "[Flit] Ad-hoc signing ${APP_DIR}..."
-codesign --force --deep --sign - "${APP_DIR}"
+CODESIGN_ID="${FLIT_CODESIGN_IDENTITY:--}"
+echo "[Flit] Ad-hoc signing ${APP_DIR} (identity: ${CODESIGN_ID})..."
+codesign --force --deep --sign "${CODESIGN_ID}" "${APP_DIR}"
 touch "${APP_DIR}"
 
 echo "[Flit] Done: ${APP_DIR}"

@@ -201,8 +201,9 @@ public final class ActionRegistry: Sendable {
                     let direct = provider.directActions(for: preparedQuery.raw, limit: directLimit)
                     for match in direct {
                         let action = match.action.withProviderID(providerID)
-                        let frecency = action.kind == .calculator ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
-                        let adjustedScore = action.kind == .calculator ? max(match.score, 10_000.0) : (match.score + frecency * 0.45)
+                        let isInstant = action.kind == .calculator || action.kind == .currency
+                        let frecency = isInstant ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
+                        let adjustedScore = isInstant ? max(match.score, 10_000.0) : (match.score + frecency * 0.45)
                         let normalized = ActionMatch(
                             action: action,
                             score: adjustedScore,
@@ -220,8 +221,9 @@ public final class ActionRegistry: Sendable {
                         let boostedDirect = provider.directActions(for: remainder, limit: directLimit)
                         for match in boostedDirect {
                             let action = match.action.withProviderID(providerID)
-                            let frecency = action.kind == .calculator ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
-                            let boostedScore = action.kind == .calculator
+                            let isInstant = action.kind == .calculator || action.kind == .currency
+                            let frecency = isInstant ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
+                            let boostedScore = isInstant
                                 ? max(match.score, 10_000.0)
                                 : (match.score + 320.0 + frecency * 0.45)
                             let normalized = ActionMatch(
@@ -242,10 +244,10 @@ public final class ActionRegistry: Sendable {
         }
 
         matches.sort { lhs, rhs in
-            let lhsCalc = lhs.action.kind == .calculator
-            let rhsCalc = rhs.action.kind == .calculator
-            if lhsCalc != rhsCalc {
-                return lhsCalc
+            let lhsInstant = lhs.action.kind == .calculator || lhs.action.kind == .currency
+            let rhsInstant = rhs.action.kind == .calculator || rhs.action.kind == .currency
+            if lhsInstant != rhsInstant {
+                return lhsInstant
             }
             if lhs.score != rhs.score {
                 return lhs.score > rhs.score

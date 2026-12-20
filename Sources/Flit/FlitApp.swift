@@ -350,23 +350,26 @@ final class FlitLauncherController {
     let emojiCatalog: EmojiCatalog
     let clipboardStore: ClipboardStore
     let calculatorProvider: CalculatorProvider
+    let currencyConverter: CurrencyConverterProvider
     let settingsActionProvider: SettingsActionProvider
 
     let panelVisibility = FlitPanelVisibility(isVisible: false)
     private var caffeinatePollTask: Task<Void, Never>?
 
     init() {
-        let appIndex = AppIndexProvider()
+        let appIndex = AppIndexProvider(userDirectories: [])
         let finderContext = FinderContextProvider(appIndex: appIndex)
         let systemCommands = SystemCommandProvider()
         let caffeinate = CaffeinateService()
         let emojiCatalog = EmojiCatalog()
         let clipboardStore = ClipboardStore()
         let calculatorProvider = CalculatorProvider()
+        let currencyConverter = CurrencyConverterProvider()
         let settingsActionProvider = SettingsActionProvider()
 
         let registry = ActionRegistry(providers: [
             calculatorProvider,
+            currencyConverter,
             appIndex,
             finderContext,
             systemCommands,
@@ -386,6 +389,7 @@ final class FlitLauncherController {
         self.emojiCatalog = emojiCatalog
         self.clipboardStore = clipboardStore
         self.calculatorProvider = calculatorProvider
+        self.currencyConverter = currencyConverter
         self.settingsActionProvider = settingsActionProvider
 
         self.registry = registry
@@ -423,6 +427,11 @@ final class FlitLauncherController {
         }
 
         clipboardStore.startMonitoring()
+
+        let currency = currencyConverter
+        Task.detached(priority: .utility) {
+            await currency.refreshRatesIfNeeded()
+        }
 
         viewModel.onDismiss = { [weak self] in
             self?.hidePanel()

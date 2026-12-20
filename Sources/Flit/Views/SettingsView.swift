@@ -680,6 +680,7 @@ public struct SettingsView: View {
         let examples: [(query: String, description: String)] = [
             ("antigravity", "Direct app launch"),
             ("240*12", "Inline calculator"),
+            ("100 usd to gbp", "Convert currencies live"),
             ("emoji", "Emoji picker"),
             ("clip", "Clipboard history"),
             ("caffeinate", "Keep Mac awake"),

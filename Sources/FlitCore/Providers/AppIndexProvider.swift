@@ -941,14 +941,19 @@ public final class AppIndexProvider: ActionProvider, Sendable {
     ) -> IndexedEntry {
         let path = url.path
         let fileStem = url.deletingPathExtension().lastPathComponent
-        let bundle = Bundle(url: url)
-        let bundleName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-        let displayName = [displayNameOverride, bundleName, fileStem]
+        let infoPlistURL = url.appendingPathComponent("Contents/Info.plist")
+        let infoDict = NSDictionary(contentsOf: infoPlistURL) as? [String: Any]
+        let plistName = (infoDict?["CFBundleDisplayName"] as? String)
+            ?? (infoDict?["CFBundleName"] as? String)
+        let localizedName = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName)
+            .map { name -> String in
+                name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
+            }
+        let displayName = [displayNameOverride, plistName, localizedName, fileStem]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? fileStem
 
-        let bundleID = bundleIdentifierOverride ?? bundle?.bundleIdentifier
+        let bundleID = bundleIdentifierOverride ?? (infoDict?["CFBundleIdentifier"] as? String)
         var aliases: [String] = []
         if fileStem.caseInsensitiveCompare(displayName) != .orderedSame {
             aliases.append(fileStem)
