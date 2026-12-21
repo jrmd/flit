@@ -3,6 +3,20 @@ import CryptoKit
 import Foundation
 import os
 
+/// Descriptor for an application whose copies are ignored and hidden from Clipboard history.
+public struct ClipboardExcludedApp: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { bundleIdentifier.lowercased() }
+    public let bundleIdentifier: String
+    public let name: String
+    public let path: String?
+
+    public init(bundleIdentifier: String, name: String, path: String? = nil) {
+        self.bundleIdentifier = bundleIdentifier
+        self.name = name
+        self.path = path
+    }
+}
+
 /// Thread-safe clipboard history store and background `NSPasteboard.general` monitor
 /// conforming to `ActionProvider`.
 ///
@@ -38,6 +52,8 @@ public final class ClipboardStore: ActionProvider, Sendable {
         var items: [ClipboardItemPayload] = []
         var indexedByID: [String: IndexedClipboardEntry] = [:]
         var imageHashes: [String: String] = [:]
+        var excludedBundleIDs: Set<String> = []
+        var excludedAppNames: Set<String> = []
         var lastChangeCount: Int?
         var loaded: Bool = false
         var monitorTask: Task<Void, Never>?
@@ -68,6 +84,7 @@ public final class ClipboardStore: ActionProvider, Sendable {
         maxUnpinnedItems: Int = ClipboardStore.defaultMaxUnpinnedItems,
         pollIntervalNanoseconds: UInt64 = ClipboardStore.defaultPollIntervalNanoseconds,
         autoSave: Bool = true,
+        excludedApps: [ClipboardExcludedApp] = [],
         onChange: (@Sendable () -> Void)? = nil
     ) {
         self.storageDirectory = storageDirectory
@@ -77,9 +94,78 @@ public final class ClipboardStore: ActionProvider, Sendable {
         self.pollIntervalNanoseconds = max(50_000_000, pollIntervalNanoseconds)
         self.autoSave = autoSave
         self.onChange = onChange
-        self.storage = OSAllocatedUnfairLock(initialState: Storage())
+        var initial = Storage()
+        initial.excludedBundleIDs = Set(
+            excludedApps.compactMap { Self.normalizeExcludedToken($0.bundleIdentifier) }
+        )
+        initial.excludedAppNames = Set(
+            excludedApps.compactMap { Self.normalizeExcludedToken($0.name) }
+        )
+        self.storage = OSAllocatedUnfairLock(initialState: initial)
 
         load(force: false)
+    }
+
+    // MARK: - Excluded Apps
+
+    /// Replaces the list of apps whose copies are ignored and hidden from Clipboard history.
+    public func setExcludedApps(_ apps: [ClipboardExcludedApp]) {
+        let bundleIDs = Set(apps.compactMap { Self.normalizeExcludedToken($0.bundleIdentifier) })
+        let names = Set(apps.compactMap { Self.normalizeExcludedToken($0.name) })
+        storage.withLock { state in
+            state.excludedBundleIDs = bundleIDs
+            state.excludedAppNames = names
+        }
+        onChange?()
+    }
+
+    /// Replaces the set of excluded bundle identifiers directly.
+    public func setExcludedBundleIDs(_ bundleIDs: Set<String>) {
+        let normalized = Set(bundleIDs.compactMap { Self.normalizeExcludedToken($0) })
+        storage.withLock { state in
+            state.excludedBundleIDs = normalized
+        }
+        onChange?()
+    }
+
+    /// Returns `true` when the given source app matches the active exclusion rules.
+    /// Matches by bundle identifier when available; falls back to app name only when `bundleID` is empty.
+    public func isSourceAppExcluded(bundleID: String?, appName: String? = nil) -> Bool {
+        let (excludedBundleIDs, excludedAppNames) = storage.withLock {
+            ($0.excludedBundleIDs, $0.excludedAppNames)
+        }
+        return Self.matchesExcludedSource(
+            bundleID: bundleID,
+            appName: appName,
+            bundleIDs: excludedBundleIDs,
+            appNames: excludedAppNames
+        )
+    }
+
+    private static func normalizeExcludedToken(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func matchesExcludedSource(
+        bundleID: String?,
+        appName: String?,
+        bundleIDs: Set<String>,
+        appNames: Set<String>
+    ) -> Bool {
+        if bundleIDs.isEmpty && appNames.isEmpty {
+            return false
+        }
+        if let bid = normalizeExcludedToken(bundleID) {
+            return bundleIDs.contains(bid)
+        }
+        if let name = normalizeExcludedToken(appName) {
+            return appNames.contains(name)
+        }
+        return false
     }
 
     deinit {
@@ -180,6 +266,10 @@ public final class ClipboardStore: ActionProvider, Sendable {
         let appName = frontmost?.localizedName
         let bundleID = frontmost?.bundleIdentifier
 
+        if isSourceAppExcluded(bundleID: bundleID, appName: appName) {
+            return nil
+        }
+
         // 1. File URLs first (Finder puts file URL + filename text + icon TIFF on pasteboard).
         let readOptions: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: readOptions) as? [URL],
@@ -253,6 +343,9 @@ public final class ClipboardStore: ActionProvider, Sendable {
         sourceBundleID: String? = nil,
         copiedAt: Date = .now
     ) -> ClipboardItemPayload? {
+        if isSourceAppExcluded(bundleID: sourceBundleID, appName: sourceAppName) {
+            return nil
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -302,7 +395,10 @@ public final class ClipboardStore: ActionProvider, Sendable {
         sourceAppName: String? = nil,
         sourceBundleID: String? = nil,
         copiedAt: Date = .now
-    ) -> ClipboardItemPayload {
+    ) -> ClipboardItemPayload? {
+        if isSourceAppExcluded(bundleID: sourceBundleID, appName: sourceAppName) {
+            return nil
+        }
         let absolute = url.absoluteString
         let previewTitle = Self.makeURLPreviewTitle(for: url)
         let payload = ClipboardItemPayload(
@@ -328,6 +424,9 @@ public final class ClipboardStore: ActionProvider, Sendable {
         sourceBundleID: String? = nil,
         copiedAt: Date = .now
     ) -> ClipboardItemPayload? {
+        if isSourceAppExcluded(bundleID: sourceBundleID, appName: sourceAppName) {
+            return nil
+        }
         guard !urls.isEmpty else { return nil }
         let standardized = urls.map { $0.standardizedFileURL }
 
@@ -378,6 +477,9 @@ public final class ClipboardStore: ActionProvider, Sendable {
         sourceBundleID: String? = nil,
         copiedAt: Date = .now
     ) -> ClipboardItemPayload? {
+        if isSourceAppExcluded(bundleID: sourceBundleID, appName: sourceAppName) {
+            return nil
+        }
         guard !pngData.isEmpty else { return nil }
 
         let digest = Self.sha256Hex(pngData)
@@ -484,10 +586,17 @@ public final class ClipboardStore: ActionProvider, Sendable {
     /// sub-millisecond performance with zero disk I/O per keystroke.
     public func items(query: String = "") -> [TargetItem] {
         load(force: false)
-        let snapshot = storage.withLock { state -> (items: [ClipboardItemPayload], indexed: [String: IndexedClipboardEntry]) in
-            (state.items, state.indexedByID)
+        let snapshot = storage.withLock { state -> (items: [ClipboardItemPayload], indexed: [String: IndexedClipboardEntry], excludedBundleIDs: Set<String>, excludedAppNames: Set<String>) in
+            (state.items, state.indexedByID, state.excludedBundleIDs, state.excludedAppNames)
         }
-        let sortedItems = snapshot.items
+        let sortedItems = snapshot.items.filter { item in
+            !Self.matchesExcludedSource(
+                bundleID: item.sourceBundleID,
+                appName: item.sourceAppName,
+                bundleIDs: snapshot.excludedBundleIDs,
+                appNames: snapshot.excludedAppNames
+            )
+        }
         let indexedMap = snapshot.indexed
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
 

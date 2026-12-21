@@ -345,4 +345,87 @@ struct AppIndexProviderTests {
         vm.targetQuery = "saf"
         #expect(vm.targetMatches.first?.title == "Safari")
     }
+
+    @Test("AppSearchScope.openOnly hides apps from stage-1 search while keeping them in Open")
+    func appSearchScopeOpenOnly() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-scope-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        _ = try makeDummyAppBundle(name: "Safari", in: tempDir)
+        _ = try makeDummyAppBundle(name: "Figma", in: tempDir)
+
+        let appIndex = AppIndexProvider(
+            appDirectories: [tempDir],
+            userDirectories: [],
+            includeRunningApps: false,
+            autoRefreshOnInit: false,
+            enableLiveWatching: false,
+            appSearchScope: .openOnly
+        )
+        await appIndex.refreshIndex()
+
+        let registry = ActionRegistry(providers: [appIndex])
+        let openAction = appIndex.actions()[0]
+
+        // L1 search hides apps when set to .openOnly.
+        #expect(appIndex.directActions(for: "safari", limit: 10).isEmpty)
+        let l1OpenOnly = registry.matchActions(query: "safari")
+        #expect(!l1OpenOnly.contains(where: { $0.action.id.hasPrefix("direct-app:") }))
+
+        // Open action and appTargets still list them.
+        let openTargets = appIndex.targetsSync(for: openAction, query: "safari")
+        #expect(openTargets?.first?.title == "Safari")
+        let appsOnly = await appIndex.appTargets(query: "fig")
+        #expect(appsOnly.first?.title == "Figma")
+
+        // Switching back to .firstSearchAndOpen immediately restores L1 direct app matches.
+        appIndex.appSearchScope = .firstSearchAndOpen
+        let restored = registry.matchActions(query: "safari")
+        #expect(restored.first?.action.title == "Safari")
+        #expect(restored.first?.action.id.hasPrefix("direct-app:") == true)
+    }
+
+    @Test("Plugin hidden-app rules suppress exact matches from stage-1 search without affecting Open or unrelated apps")
+    func pluginHiddenAppsSuppressStageOneOnly() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flit-hidden-apps-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        _ = try makeDummyAppBundle(name: "System Settings", in: tempDir)
+        _ = try makeDummyAppBundle(name: "System Information", in: tempDir)
+        _ = try makeDummyAppBundle(name: "Safari", in: tempDir)
+
+        let appIndex = AppIndexProvider(
+            appDirectories: [tempDir],
+            userDirectories: [],
+            includeRunningApps: false,
+            autoRefreshOnInit: false,
+            enableLiveWatching: false
+        )
+        await appIndex.refreshIndex()
+
+        let registry = ActionRegistry(providers: [appIndex])
+        let openAction = appIndex.actions()[0]
+
+        // Hide by display name.
+        appIndex.setPluginHiddenApps(["System Settings"])
+        let byName = registry.matchActions(query: "system")
+        #expect(!byName.contains(where: { $0.action.title == "System Settings" }))
+        #expect(byName.contains(where: { $0.action.title == "System Information" }))
+        #expect(registry.matchActions(query: "safari").first?.action.title == "Safari")
+        #expect(appIndex.targetsSync(for: openAction, query: "settings")?.first?.title == "System Settings")
+
+        // Hide by bundle ID.
+        appIndex.setPluginHiddenApps(["com.flit.test.system-settings"])
+        let byBundleID = appIndex.directActions(for: "settings", limit: 10)
+        #expect(!byBundleID.contains(where: { $0.action.title == "System Settings" }))
+        #expect(appIndex.targetsSync(for: openAction, query: "settings")?.first?.title == "System Settings")
+
+        // Clearing hidden apps restores L1 match immediately.
+        appIndex.setPluginHiddenApps([])
+        #expect(appIndex.directActions(for: "settings", limit: 10).first?.action.title == "System Settings")
+    }
 }

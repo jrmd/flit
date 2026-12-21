@@ -201,7 +201,7 @@ public final class ActionRegistry: Sendable {
                     let direct = provider.directActions(for: preparedQuery.raw, limit: directLimit)
                     for match in direct {
                         let action = match.action.withProviderID(providerID)
-                        let isInstant = action.kind == .calculator || action.kind == .currency || action.kind == .timeZone
+                        let isInstant = Self.isInstantResult(action)
                         let frecency = isInstant ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
                         let adjustedScore = isInstant ? max(match.score, 10_000.0) : (match.score + frecency * 0.45)
                         let normalized = ActionMatch(
@@ -221,7 +221,7 @@ public final class ActionRegistry: Sendable {
                         let boostedDirect = provider.directActions(for: remainder, limit: directLimit)
                         for match in boostedDirect {
                             let action = match.action.withProviderID(providerID)
-                            let isInstant = action.kind == .calculator || action.kind == .currency || action.kind == .timeZone
+                            let isInstant = Self.isInstantResult(action)
                             let frecency = isInstant ? 0.0 : (frecencyScores[FrecencyStore.actionKey(action.id)] ?? 0)
                             let boostedScore = isInstant
                                 ? max(match.score, 10_000.0)
@@ -244,8 +244,8 @@ public final class ActionRegistry: Sendable {
         }
 
         matches.sort { lhs, rhs in
-            let lhsInstant = lhs.action.kind == .calculator || lhs.action.kind == .currency || lhs.action.kind == .timeZone
-            let rhsInstant = rhs.action.kind == .calculator || rhs.action.kind == .currency || rhs.action.kind == .timeZone
+            let lhsInstant = Self.isInstantResult(lhs.action)
+            let rhsInstant = Self.isInstantResult(rhs.action)
             if lhsInstant != rhsInstant {
                 return lhsInstant
             }
@@ -262,6 +262,11 @@ public final class ActionRegistry: Sendable {
             return Array(matches.prefix(limit))
         }
         return matches
+    }
+
+    private static func isInstantResult(_ action: FlitAction) -> Bool {
+        guard !action.requiresTarget, action.directPayload != nil else { return false }
+        return action.kind == .calculator || action.kind == .currency || action.kind == .timeZone
     }
 
     /// Synchronously retrieves cached targets when the owning provider supports `targetsSync`.

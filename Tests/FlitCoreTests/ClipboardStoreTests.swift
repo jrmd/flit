@@ -196,4 +196,46 @@ struct ClipboardStoreTests {
         let xattrSize = getxattr(dir.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, 0)
         #expect(xattrSize > 0)
     }
+
+    @Test("Excluded apps block new captures, hide existing items non-destructively, and support name fallback")
+    func excludedAppsBlockAndHide() {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ClipboardStore(storageDirectory: dir, autoSave: false)
+        // Seed existing items before exclusion.
+        let seededExcluded = store.captureText("Old secret", sourceAppName: "SecretApp", sourceBundleID: "com.example.secret")
+        let seededAllowed = store.captureText("Public note", sourceAppName: "Notes", sourceBundleID: "com.apple.Notes")
+        let seededNameOnly = store.captureText("Name only copy", sourceAppName: "SecretApp", sourceBundleID: nil)
+        let seededSameNameOtherBundle = store.captureText("Different bundle", sourceAppName: "SecretApp", sourceBundleID: "com.other.app")
+        #expect(seededExcluded != nil)
+        #expect(seededAllowed != nil)
+        #expect(seededNameOnly != nil)
+        #expect(seededSameNameOtherBundle != nil)
+
+        // Exclude SecretApp by bundle ID + name.
+        store.setExcludedApps([
+            ClipboardExcludedApp(bundleIdentifier: "com.example.secret", name: "SecretApp")
+        ])
+
+        // New captures of every kind from the excluded bundle ID are ignored.
+        #expect(store.captureText("Blocked text", sourceAppName: "SecretApp", sourceBundleID: "com.example.secret") == nil)
+        #expect(store.captureURL(URL(string: "https://example.com")!, sourceAppName: "SecretApp", sourceBundleID: "com.example.secret") == nil)
+        #expect(store.captureFileURLs([URL(fileURLWithPath: "/tmp/a.txt")], sourceAppName: "SecretApp", sourceBundleID: "com.example.secret") == nil)
+        #expect(store.captureImage(pngData: Self.samplePNG, pixelWidth: 1, pixelHeight: 1, sourceAppName: "SecretApp", sourceBundleID: "com.example.secret") == nil)
+
+        // Existing matching items are hidden from items(query:).
+        let visibleTitles = store.items().map(\.title)
+        #expect(!visibleTitles.contains("Old secret"))
+        #expect(!visibleTitles.contains("Name only copy"))
+        #expect(visibleTitles.contains("Public note"))
+        #expect(visibleTitles.contains("Different bundle"))
+
+        // Un-excluding restores previously stored items.
+        store.setExcludedApps([])
+        let restoredTitles = store.items().map(\.title)
+        #expect(restoredTitles.contains("Old secret"))
+        #expect(restoredTitles.contains("Name only copy"))
+        #expect(store.allPayloads().count == 4)
+    }
 }

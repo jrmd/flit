@@ -110,6 +110,29 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
         case kVK_ANSI_Comma: return ","
         case kVK_ANSI_Period: return "."
         case kVK_ANSI_Grave: return "`"
+        case kVK_ANSI_Minus: return "-"
+        case kVK_ANSI_Equal: return "="
+        case kVK_ANSI_LeftBracket: return "["
+        case kVK_ANSI_RightBracket: return "]"
+        case kVK_ANSI_Quote: return "'"
+        case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_UpArrow: return "↑"
+        case kVK_DownArrow: return "↓"
+        case kVK_F1: return "F1"
+        case kVK_F2: return "F2"
+        case kVK_F3: return "F3"
+        case kVK_F4: return "F4"
+        case kVK_F5: return "F5"
+        case kVK_F6: return "F6"
+        case kVK_F7: return "F7"
+        case kVK_F8: return "F8"
+        case kVK_F9: return "F9"
+        case kVK_F10: return "F10"
+        case kVK_F11: return "F11"
+        case kVK_F12: return "F12"
         default: return "Key \(keyCode)"
         }
     }
@@ -119,82 +142,173 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
     public static let userDefaultsKey = "flit.hotkeyShortcut"
 
     public static func load(from defaults: UserDefaults = .standard) -> HotkeyShortcut {
-        guard let data = defaults.data(forKey: userDefaultsKey),
+        loadOptional(forKey: userDefaultsKey, from: defaults) ?? .optionSpace
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        Self.saveOptional(self, forKey: Self.userDefaultsKey, to: defaults)
+    }
+
+    public static func loadOptional(forKey key: String, from defaults: UserDefaults = .standard) -> HotkeyShortcut? {
+        guard let data = defaults.data(forKey: key),
               let decoded = try? JSONDecoder().decode(HotkeyShortcut.self, from: data) else {
-            return .optionSpace
+            return nil
         }
         return decoded
     }
 
-    public func save(to defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(self) {
-            defaults.set(data, forKey: Self.userDefaultsKey)
+    public static func saveOptional(_ shortcut: HotkeyShortcut?, forKey key: String, to defaults: UserDefaults = .standard) {
+        if let shortcut, let data = try? JSONEncoder().encode(shortcut) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
         }
     }
 }
 
-/// Manages a single configurable global hotkey using Carbon `RegisterEventHotKey`.
+/// Configurable global hotkey slots managed by `HotkeyManager`.
+public enum HotkeySlot: UInt32, CaseIterable, Sendable, Hashable, Codable, Identifiable {
+    case launcher = 1
+    case clipboard = 2
+    case emoji = 3
+
+    public var id: UInt32 { rawValue }
+
+    public var userDefaultsKey: String {
+        switch self {
+        case .launcher: HotkeyShortcut.userDefaultsKey
+        case .clipboard: "flit.clipboardHotkeyShortcut"
+        case .emoji: "flit.emojiHotkeyShortcut"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .launcher: "Toggle launcher"
+        case .clipboard: "Open Clipboard"
+        case .emoji: "Open Emojis"
+        }
+    }
+}
+
+/// Manages configurable global hotkeys using a single Carbon `EventHandlerRef` and `RegisterEventHotKey`.
 @MainActor
 @Observable
 public final class HotkeyManager {
     public static let shared = HotkeyManager()
 
     private static let hotKeySignature: OSType = 0x464C_4954 // "FLIT"
-    private static let hotKeyID: UInt32 = 1
 
     private var eventHandlerRef: EventHandlerRef?
-    private var hotKeyRef: EventHotKeyRef?
-    private var onTrigger: (@MainActor () -> Void)?
+    private var hotKeyRefs: [HotkeySlot: EventHotKeyRef] = [:]
+    private var handlers: [HotkeySlot: @MainActor () -> Void] = [:]
     private var isPausedForRecording: Bool = false
 
     public private(set) var isEnabled: Bool = true
-    public private(set) var shortcut: HotkeyShortcut = HotkeyShortcut.load()
+    public private(set) var shortcuts: [HotkeySlot: HotkeyShortcut]
     public private(set) var lastRegistrationStatus: OSStatus = noErr
-    public private(set) var conflictMessage: String?
+    public private(set) var conflictMessages: [HotkeySlot: String] = [:]
 
-    private init() {}
+    /// Convenience accessor for the primary launcher hotkey.
+    public var shortcut: HotkeyShortcut {
+        shortcuts[.launcher] ?? .optionSpace
+    }
+
+    /// Convenience accessor for the primary launcher conflict message.
+    public var conflictMessage: String? {
+        conflictMessages[.launcher]
+    }
+
+    private init() {
+        var initial: [HotkeySlot: HotkeyShortcut] = [
+            .launcher: HotkeyShortcut.load()
+        ]
+        if let clipboard = HotkeyShortcut.loadOptional(forKey: HotkeySlot.clipboard.userDefaultsKey) {
+            initial[.clipboard] = clipboard
+        }
+        if let emoji = HotkeyShortcut.loadOptional(forKey: HotkeySlot.emoji.userDefaultsKey) {
+            initial[.emoji] = emoji
+        }
+        self.shortcuts = initial
+    }
+
+    public func shortcut(for slot: HotkeySlot) -> HotkeyShortcut? {
+        shortcuts[slot]
+    }
+
+    public func conflictMessage(for slot: HotkeySlot) -> String? {
+        conflictMessages[slot]
+    }
 
     public func register(
         shortcut: HotkeyShortcut? = nil,
         enabled: Bool = true,
         handler: @escaping @MainActor () -> Void
     ) {
-        let resolvedShortcut = shortcut ?? self.shortcut
-        self.shortcut = resolvedShortcut
         self.isEnabled = enabled
-        self.onTrigger = handler
-
-        installEventHandlerIfNeeded()
-        applyRegistration()
+        let resolvedShortcut = shortcut ?? self.shortcut
+        register(slot: .launcher, shortcut: resolvedShortcut, handler: handler)
     }
 
-    /// Rebinds the global hotkey live without restarting, persisting the new shortcut.
+    public func register(
+        slot: HotkeySlot,
+        shortcut: HotkeyShortcut?,
+        handler: @escaping @MainActor () -> Void
+    ) {
+        if let shortcut {
+            shortcuts[slot] = shortcut
+        } else if slot != .launcher {
+            shortcuts.removeValue(forKey: slot)
+        }
+        handlers[slot] = handler
+
+        installEventHandlerIfNeeded()
+        applyAllRegistrations()
+    }
+
+    /// Rebinds the primary launcher global hotkey live without restarting, persisting the new shortcut.
     @discardableResult
     public func updateShortcut(_ newShortcut: HotkeyShortcut, defaults: UserDefaults = .standard) -> OSStatus {
-        self.shortcut = newShortcut
-        newShortcut.save(to: defaults)
-        return applyRegistration()
+        updateShortcut(newShortcut, for: .launcher, defaults: defaults)
+    }
+
+    /// Rebinds or clears any global hotkey slot live without restarting, persisting the change.
+    @discardableResult
+    public func updateShortcut(
+        _ newShortcut: HotkeyShortcut?,
+        for slot: HotkeySlot,
+        defaults: UserDefaults = .standard
+    ) -> OSStatus {
+        if let newShortcut {
+            shortcuts[slot] = newShortcut
+            HotkeyShortcut.saveOptional(newShortcut, forKey: slot.userDefaultsKey, to: defaults)
+        } else {
+            guard slot != .launcher else { return lastRegistrationStatus }
+            shortcuts.removeValue(forKey: slot)
+            HotkeyShortcut.saveOptional(nil, forKey: slot.userDefaultsKey, to: defaults)
+        }
+        return applyAllRegistrations()
     }
 
     public func setEnabled(_ enabled: Bool) {
         self.isEnabled = enabled
-        applyRegistration()
+        applyAllRegistrations()
     }
 
-    /// Temporarily unregisters the active Carbon hotkey while the user records a new shortcut.
+    /// Temporarily unregisters all active Carbon hotkeys while the user records a new shortcut.
     public func pauseForRecording() {
         isPausedForRecording = true
-        unregisterHotKeyOnly()
+        unregisterHotKeysOnly()
     }
 
-    /// Resumes registering the active shortcut after recording ends or is canceled.
+    /// Resumes registering active shortcuts after recording ends or is canceled.
     public func resumeAfterRecording() {
         isPausedForRecording = false
-        applyRegistration()
+        applyAllRegistrations()
     }
 
     public func unregister() {
-        unregisterHotKeyOnly()
+        unregisterHotKeysOnly()
         if let handlerRef = eventHandlerRef {
             RemoveEventHandler(handlerRef)
             eventHandlerRef = nil
@@ -202,47 +316,77 @@ public final class HotkeyManager {
     }
 
     @discardableResult
-    private func applyRegistration() -> OSStatus {
+    private func applyAllRegistrations() -> OSStatus {
         installEventHandlerIfNeeded()
-        unregisterHotKeyOnly()
-        conflictMessage = nil
+        unregisterHotKeysOnly()
+        conflictMessages = [:]
 
         guard isEnabled, !isPausedForRecording else {
             lastRegistrationStatus = noErr
             return noErr
         }
 
-        let id = EventHotKeyID(signature: Self.hotKeySignature, id: Self.hotKeyID)
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            shortcut.keyCode,
-            shortcut.carbonModifiers,
-            id,
-            GetApplicationEventTarget(),
-            0,
-            &ref
-        )
-        self.hotKeyRef = ref
-        self.lastRegistrationStatus = status
-
-        if status != noErr {
-            if shortcut.isCommandSpace {
-                conflictMessage = "⌘ Space is already claimed by Spotlight. Disable it in System Settings → Keyboard → Keyboard Shortcuts → Spotlight, then retry."
-            } else {
-                conflictMessage = "\(shortcut.displayString) could not be registered (error \(status)). Choose another shortcut."
-            }
-        } else if shortcut.isCommandSpace && ref == nil {
-            conflictMessage = "⌘ Space may be claimed by Spotlight. Disable Spotlight's shortcut in System Settings → Keyboard → Keyboard Shortcuts."
+        struct Combo: Hashable {
+            let keyCode: UInt32
+            let modifiers: UInt32
         }
 
-        return status
+        var claimedCombos: [Combo: HotkeySlot] = [:]
+        var overallStatus: OSStatus = noErr
+
+        for slot in HotkeySlot.allCases {
+            guard let shortcut = shortcuts[slot], handlers[slot] != nil else {
+                continue
+            }
+
+            let combo = Combo(keyCode: shortcut.keyCode, modifiers: shortcut.carbonModifiers)
+            if let earlierSlot = claimedCombos[combo] {
+                conflictMessages[slot] = "\(shortcut.displayString) is already assigned to \(earlierSlot.displayName)."
+                continue
+            }
+            claimedCombos[combo] = slot
+
+            let id = EventHotKeyID(signature: Self.hotKeySignature, id: slot.rawValue)
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                shortcut.keyCode,
+                shortcut.carbonModifiers,
+                id,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+
+            if let ref {
+                hotKeyRefs[slot] = ref
+            }
+
+            if slot == .launcher {
+                overallStatus = status
+            } else if overallStatus == noErr && status != noErr {
+                overallStatus = status
+            }
+
+            if status != noErr {
+                if shortcut.isCommandSpace {
+                    conflictMessages[slot] = "⌘ Space is already claimed by Spotlight. Disable it in System Settings → Keyboard → Keyboard Shortcuts → Spotlight, then retry."
+                } else {
+                    conflictMessages[slot] = "\(shortcut.displayString) could not be registered (error \(status)). Choose another shortcut."
+                }
+            } else if shortcut.isCommandSpace && ref == nil {
+                conflictMessages[slot] = "⌘ Space may be claimed by Spotlight. Disable Spotlight's shortcut in System Settings → Keyboard → Keyboard Shortcuts."
+            }
+        }
+
+        lastRegistrationStatus = overallStatus
+        return overallStatus
     }
 
-    private func unregisterHotKeyOnly() {
-        if let ref = hotKeyRef {
+    private func unregisterHotKeysOnly() {
+        for ref in hotKeyRefs.values {
             UnregisterEventHotKey(ref)
-            hotKeyRef = nil
         }
+        hotKeyRefs.removeAll()
     }
 
     private func installEventHandlerIfNeeded() {
@@ -267,12 +411,12 @@ public final class HotkeyManager {
             )
             guard status == noErr,
                   hotKeyID.signature == HotkeyManager.hotKeySignature,
-                  hotKeyID.id == HotkeyManager.hotKeyID else {
+                  let slot = HotkeySlot(rawValue: hotKeyID.id) else {
                 return OSStatus(eventNotHandledErr)
             }
 
             Task { @MainActor in
-                HotkeyManager.shared.handleHotKeyPressed()
+                HotkeyManager.shared.handleHotKeyPressed(slot: slot)
             }
             return noErr
         }
@@ -289,8 +433,8 @@ public final class HotkeyManager {
         self.eventHandlerRef = installedRef
     }
 
-    private func handleHotKeyPressed() {
+    private func handleHotKeyPressed(slot: HotkeySlot) {
         guard isEnabled, !isPausedForRecording else { return }
-        onTrigger?()
+        handlers[slot]?()
     }
 }

@@ -27,7 +27,10 @@ struct FlitApp: App {
                 updates: appDelegate.updates,
                 pluginManager: appDelegate.controller.pluginManager,
                 pluginRegistryClient: appDelegate.controller.pluginRegistryClient,
-                pluginSettingsStore: appDelegate.controller.pluginSettingsStore
+                pluginSettingsStore: appDelegate.controller.pluginSettingsStore,
+                loadInstalledApps: { @Sendable [appIndex = appDelegate.controller.appIndex] in
+                    await appIndex.indexedApps()
+                }
             )
         }
     }
@@ -109,6 +112,7 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
         }
 
         let loadStats: (@Sendable () async -> FlitSettingsStats)?
+        let loadInstalledApps: (@Sendable () async -> [AppIndexProvider.IndexedEntry])?
         let onRebuildIndex: (@Sendable () async -> Int)?
         let onClearUnpinnedClipboard: (@MainActor () -> Void)?
         let onOpenLauncher: (@MainActor () -> Void)?
@@ -129,6 +133,9 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
                     caffeinateStatus: caff
                 )
             }
+            loadInstalledApps = { @Sendable in
+                await appIndex.indexedApps()
+            }
             onRebuildIndex = { @Sendable in
                 await appIndex.refreshIndex()
                 return await appIndex.indexedApps().count
@@ -142,6 +149,7 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
             }
         } else {
             loadStats = nil
+            loadInstalledApps = nil
             onRebuildIndex = nil
             onClearUnpinnedClipboard = nil
             onOpenLauncher = nil
@@ -156,6 +164,7 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWindowDeleg
             pluginRegistryClient: controllerRef?.pluginRegistryClient,
             pluginSettingsStore: controllerRef?.pluginSettingsStore,
             loadStats: loadStats,
+            loadInstalledApps: loadInstalledApps,
             onRebuildIndex: onRebuildIndex,
             onClearUnpinnedClipboard: onClearUnpinnedClipboard,
             onOpenLauncher: onOpenLauncher
@@ -310,7 +319,7 @@ private struct FlitMenuBarLabel: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                 } else {
                     Image(systemName: "bird.fill")
                 }
@@ -321,7 +330,7 @@ private struct FlitMenuBarLabel: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                 } else {
                     Image(systemName: "bird.fill")
                 }
@@ -338,6 +347,20 @@ private struct FlitMenuBarContent: View {
     var body: some View {
         Button("Open Flit (\(HotkeyManager.shared.shortcut.displayString))") {
             controller.togglePanel()
+        }
+
+        Button(
+            HotkeyManager.shared.shortcut(for: .clipboard).map { "Open Clipboard (\($0.displayString))" }
+                ?? "Open Clipboard"
+        ) {
+            controller.togglePanel(forActionID: ClipboardStore.actionID)
+        }
+
+        Button(
+            HotkeyManager.shared.shortcut(for: .emoji).map { "Open Emojis (\($0.displayString))" }
+                ?? "Open Emojis"
+        ) {
+            controller.togglePanel(forActionID: EmojiCatalog.actionID)
         }
 
         if controller.viewModel.caffeinateStatus.isActive {
@@ -553,6 +576,8 @@ final class FlitLauncherController {
         let frecency = FrecencyStore()
         let executor = ActionExecutor(registry: registry, frecency: frecency)
         let settings = FlitSettingsStore.shared
+        appIndex.appSearchScope = settings.appSearchScope
+        clipboardStore.setExcludedApps(settings.excludedClipboardApps)
 
         let pluginSettingsStore = PluginSettingsStore()
         let pluginCacheStore = PluginCacheStore()
@@ -610,6 +635,14 @@ final class FlitLauncherController {
         settings.onTemperatureUnitChanged = { [weak self] unit in
             self?.viewModel.temperatureUnit = unit
         }
+        settings.onAppSearchScopeChanged = { [weak self] scope in
+            self?.appIndex.appSearchScope = scope
+        }
+        settings.onExcludedClipboardAppsChanged = { [weak self] apps in
+            guard let self else { return }
+            self.clipboardStore.setExcludedApps(apps)
+            Task { await self.viewModel.reloadTargetsNow() }
+        }
 
         viewModel.caffeinateStatusProvider = { [caffeinate] in
             await caffeinate.status()
@@ -622,6 +655,9 @@ final class FlitLauncherController {
 
         clipboardStore.startMonitoring()
 
+        pluginManager.onHiddenAppsChanged = { [weak self] hidden in
+            self?.appIndex.setPluginHiddenApps(hidden)
+        }
         pluginManager.loadAll()
         pluginManager.startWatching()
 
@@ -669,6 +705,18 @@ final class FlitLauncherController {
         ) { [weak self] in
             self?.togglePanel()
         }
+        HotkeyManager.shared.register(
+            slot: .clipboard,
+            shortcut: settings.clipboardShortcut
+        ) { [weak self] in
+            self?.togglePanel(forActionID: ClipboardStore.actionID)
+        }
+        HotkeyManager.shared.register(
+            slot: .emoji,
+            shortcut: settings.emojiShortcut
+        ) { [weak self] in
+            self?.togglePanel(forActionID: EmojiCatalog.actionID)
+        }
 
         startCaffeinateStatusPolling()
     }
@@ -687,6 +735,26 @@ final class FlitLauncherController {
         } else {
             showPanel()
         }
+    }
+
+    func togglePanel(forActionID actionID: String) {
+        if panel.isVisible {
+            if viewModel.selectedAction?.id == actionID && viewModel.isDualPill {
+                hidePanel(resetState: true)
+            } else {
+                viewModel.prepareToShowAction(id: actionID, previousApp: panel.previousFrontmostApp)
+                scheduleFocusRestore()
+            }
+            return
+        }
+
+        hasPreservedState = false
+        panelVisibility.isVisible = true
+        panel.updateAppearance(override: colorScheme(for: FlitSettingsStore.shared.appearancePreference))
+        panel.showCapturingFrontmostApp(preferredFocusIdentifier: FlitTextField.targetFieldIdentifier) { [weak self] previousApp in
+            self?.viewModel.prepareToShowAction(id: actionID, previousApp: previousApp)
+        }
+        scheduleFocusRestore()
     }
 
     func showPanel() {

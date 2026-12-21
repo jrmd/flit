@@ -102,6 +102,7 @@ public final class LauncherViewModel {
     private var isUpdatingProgrammatically = false
     private var actionQueryGeneration: UInt64 = 0
     private var targetQueryGeneration: UInt64 = 0
+    private var openedDirectlyToAction: Bool = false
 
     // MARK: - Init
 
@@ -278,6 +279,7 @@ public final class LauncherViewModel {
         actionMatches = []
         targetMatches = []
         resetPluginUIState()
+        openedDirectlyToAction = false
         emojiCategoryFilter = .all
         presentationMode = defaultPresentationMode
         state = .idleAction
@@ -286,6 +288,16 @@ public final class LauncherViewModel {
         Task { [weak self] in
             await self?.refreshFrecencyCache()
             await self?.refreshCaffeinateStatus()
+        }
+    }
+
+    /// Prepares the launcher and immediately locks a specific action (e.g. Clipboard or Emojis)
+    /// so dedicated global shortcuts land straight inside its target picker.
+    public func prepareToShowAction(id actionID: String, previousApp: NSRunningApplication?) {
+        prepareToShow(previousApp: previousApp)
+        if let action = registry.action(id: actionID) {
+            openedDirectlyToAction = true
+            lockAction(action)
         }
     }
 
@@ -304,6 +316,7 @@ public final class LauncherViewModel {
         lastFeedback = nil
         activeWeatherReport = nil
         resetPluginUIState()
+        openedDirectlyToAction = false
         emojiCategoryFilter = .all
         state = .idleAction
     }
@@ -809,7 +822,11 @@ public final class LauncherViewModel {
             selectedIndex = 0
             state = .idleAction
         case .targetFilter, .readyToRun:
-            unlockTargetToAction()
+            if openedDirectlyToAction {
+                onDismiss?()
+            } else {
+                unlockTargetToAction()
+            }
         case .idleAction:
             onDismiss?()
         }
@@ -892,6 +909,7 @@ public final class LauncherViewModel {
         lastFeedback = nil
         activeWeatherReport = nil
         resetPluginUIState()
+        openedDirectlyToAction = false
         emojiCategoryFilter = .all
         presentationMode = defaultPresentationMode
         state = .idleAction

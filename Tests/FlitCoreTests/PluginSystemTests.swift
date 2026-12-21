@@ -2016,4 +2016,69 @@ struct LauncherPluginUXTests {
         await vm.handleReturn()
         #expect(requestedPluginID == "mock-plugin")
     }
+
+    @Test("PluginManifest decodes hiddenApps/suppressedApps and PluginManager syncs activeHiddenApps")
+    @MainActor
+    func pluginHiddenAppsManifestAndManagerSync() throws {
+        let dir = try makeTempDirectory(prefix: "flit-hidden-plugins")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Decode hiddenApps, suppressedApps, explicit empty [], and omitted.
+        let hiddenJSON = Data(#"{"id":"p1","name":"P1","version":"1.0.0","hiddenApps":["App One","com.example.one"]}"#.utf8)
+        let suppressedJSON = Data(#"{"id":"p2","name":"P2","version":"1.0.0","suppressedApps":["App Two"]}"#.utf8)
+        let explicitEmptyJSON = Data(#"{"id":"system-settings","name":"System Settings","version":"1.0.0","hiddenApps":[]}"#.utf8)
+        let omittedJSON = Data(#"{"id":"system-settings","name":"System Settings","version":"1.0.0"}"#.utf8)
+
+        let m1 = try JSONDecoder().decode(PluginManifest.self, from: hiddenJSON)
+        #expect(m1.hasExplicitHiddenApps == true)
+        #expect(m1.hiddenApps == ["App One", "com.example.one"])
+
+        let m2 = try JSONDecoder().decode(PluginManifest.self, from: suppressedJSON)
+        #expect(m2.hasExplicitHiddenApps == true)
+        #expect(m2.hiddenApps == ["App Two"])
+
+        let m3 = try JSONDecoder().decode(PluginManifest.self, from: explicitEmptyJSON)
+        #expect(m3.hasExplicitHiddenApps == true)
+        #expect(m3.hiddenApps.isEmpty)
+        #expect(PluginManager.effectiveHiddenApps(for: m3).isEmpty)
+
+        let m4 = try JSONDecoder().decode(PluginManifest.self, from: omittedJSON)
+        #expect(m4.hasExplicitHiddenApps == false)
+        #expect(PluginManager.effectiveHiddenApps(for: m4) == ["com.apple.systempreferences", "System Settings"])
+
+        // PluginManager syncs hidden apps on load, toggle, disable, and uninstall.
+        let registry = ActionRegistry()
+        let settingsStore = PluginSettingsStore(storageDirectory: dir.appendingPathComponent("settings"))
+        let cacheStore = PluginCacheStore(persistenceURL: nil)
+        let manager = PluginManager(
+            pluginsDirectory: dir.appendingPathComponent("Plugins"),
+            registry: registry,
+            settingsStore: settingsStore,
+            cacheStore: cacheStore
+        )
+
+        var snapshots: [[String]] = []
+        manager.onHiddenAppsChanged = { snapshots.append($0) }
+
+        try manager.installPlugin(id: "system-settings", files: ["plugin.json": omittedJSON], source: .local, approvedPermissions: [])
+        #expect(manager.activeHiddenApps == ["com.apple.systempreferences", "System Settings"])
+        #expect(snapshots.last == ["com.apple.systempreferences", "System Settings"])
+
+        manager.setHideAppsInFirstSearch(id: "system-settings", false)
+        #expect(manager.activeHiddenApps.isEmpty)
+        #expect(snapshots.last == [])
+
+        manager.setHideAppsInFirstSearch(id: "system-settings", true)
+        #expect(manager.activeHiddenApps == ["com.apple.systempreferences", "System Settings"])
+
+        manager.setEnabled(id: "system-settings", false)
+        #expect(manager.activeHiddenApps.isEmpty)
+
+        manager.setEnabled(id: "system-settings", true)
+        #expect(manager.activeHiddenApps == ["com.apple.systempreferences", "System Settings"])
+
+        try manager.uninstallPlugin(id: "system-settings")
+        #expect(manager.activeHiddenApps.isEmpty)
+        #expect(snapshots.last == [])
+    }
 }

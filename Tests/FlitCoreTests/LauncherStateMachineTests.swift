@@ -565,4 +565,72 @@ struct LauncherStateMachineTests {
         #expect(vm.selectedIndex == preservedIndex)
         #expect(vm.focusRequestID > focusBefore)
     }
+
+    @Test("prepareToShowAction locks Clipboard or Emoji directly; Escape dismisses and Backspace unlocks")
+    @MainActor
+    func prepareToShowActionDirectShortcuts() async {
+        final class ClipAndEmojiProvider: ActionProvider, @unchecked Sendable {
+            let id = "ClipAndEmojiProvider"
+            static let clipAction = FlitAction(
+                id: "clipboard",
+                title: "Clipboard",
+                kind: .clipboard,
+                icon: .sfSymbol(name: "doc.on.clipboard"),
+                requiresTarget: true,
+                supportsRichPrototype: .clipboard,
+                placeholder: "Search clipboard..."
+            )
+            static let emojiAction = FlitAction(
+                id: "emoji",
+                title: "Emoji",
+                kind: .emoji,
+                icon: .sfSymbol(name: "face.smiling"),
+                requiresTarget: true,
+                supportsRichPrototype: .emoji,
+                placeholder: "Search emojis..."
+            )
+            func actions() -> [FlitAction] { [Self.clipAction, Self.emojiAction] }
+            func targets(for action: FlitAction, query: String) async -> [TargetItem] {
+                if action.id == "clipboard" {
+                    return [TargetItem(id: "c1", title: "Copied", icon: .sfSymbol(name: "doc.text"), payload: .text("Copied"))]
+                }
+                return [TargetItem(id: "e1", title: "Rocket", icon: .emoji("🚀"), payload: .emoji(EmojiPayload(character: "🚀", name: "Rocket", category: .travel)))]
+            }
+            func execute(action: FlitAction, target: TargetItem?) async throws -> ExecutionFeedback {
+                .success("OK")
+            }
+        }
+
+        let registry = ActionRegistry(providers: [ClipAndEmojiProvider()])
+        let (frecency, tempDir) = makeTempFrecencyStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var dismissed = 0
+        let vm = LauncherViewModel(registry: registry, frecency: frecency, defaultPresentationMode: .rich)
+        vm.onDismiss = { dismissed += 1 }
+
+        // Direct open to Clipboard lands straight in targetFilter with rich mode & targets.
+        vm.prepareToShowAction(id: "clipboard", previousApp: nil)
+        await vm.reloadTargetsNow()
+        #expect(vm.state == .targetFilter)
+        #expect(vm.selectedAction?.id == "clipboard")
+        #expect(vm.presentationMode == .rich)
+        #expect(vm.targetMatches.first?.title == "Copied")
+
+        // Single Escape dismisses a shortcut-summoned picker immediately.
+        vm.handleEscape()
+        #expect(dismissed == 1)
+
+        // Direct open to Emoji also lands straight in targetFilter; Backspace unlocks back to idleAction.
+        vm.prepareToShowAction(id: "emoji", previousApp: nil)
+        await vm.reloadTargetsNow()
+        #expect(vm.state == .targetFilter)
+        #expect(vm.selectedAction?.id == "emoji")
+        #expect(vm.targetMatches.first?.title == "Rocket")
+
+        vm.handleBackspaceOnEmptyTarget()
+        #expect(vm.state == .idleAction)
+        #expect(vm.selectedAction == nil)
+        #expect(dismissed == 1)
+    }
 }

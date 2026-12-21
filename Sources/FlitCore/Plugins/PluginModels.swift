@@ -752,6 +752,8 @@ public struct PluginManifest: Codable, Sendable, Hashable, Identifiable {
     public let permissions: [String]
     public let settings: [PluginSettingSchema]
     public let actions: [PluginActionManifest]
+    public let hiddenApps: [String]
+    public let hasExplicitHiddenApps: Bool
 
     public init(
         id: String,
@@ -764,7 +766,8 @@ public struct PluginManifest: Codable, Sendable, Hashable, Identifiable {
         entry: String? = nil,
         permissions: [String] = [],
         settings: [PluginSettingSchema] = [],
-        actions: [PluginActionManifest] = []
+        actions: [PluginActionManifest] = [],
+        hiddenApps: [String]? = nil
     ) {
         self.id = id
         self.name = name
@@ -777,10 +780,13 @@ public struct PluginManifest: Codable, Sendable, Hashable, Identifiable {
         self.permissions = permissions
         self.settings = settings
         self.actions = actions
+        self.hiddenApps = hiddenApps ?? []
+        self.hasExplicitHiddenApps = (hiddenApps != nil)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, version, description, author, category, icon, entry, permissions, settings, actions
+        case hiddenApps, suppressedApps
     }
 
     public init(from decoder: any Decoder) throws {
@@ -796,6 +802,34 @@ public struct PluginManifest: Codable, Sendable, Hashable, Identifiable {
         self.permissions = try container.decodeIfPresent([String].self, forKey: .permissions) ?? []
         self.settings = try container.decodeIfPresent([PluginSettingSchema].self, forKey: .settings) ?? []
         self.actions = try container.decodeIfPresent([PluginActionManifest].self, forKey: .actions) ?? []
+        if container.contains(.hiddenApps) {
+            self.hiddenApps = try container.decode([String].self, forKey: .hiddenApps)
+            self.hasExplicitHiddenApps = true
+        } else if container.contains(.suppressedApps) {
+            self.hiddenApps = try container.decode([String].self, forKey: .suppressedApps)
+            self.hasExplicitHiddenApps = true
+        } else {
+            self.hiddenApps = []
+            self.hasExplicitHiddenApps = false
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(version, forKey: .version)
+        try container.encode(description, forKey: .description)
+        try container.encode(author, forKey: .author)
+        try container.encode(category, forKey: .category)
+        try container.encode(icon, forKey: .icon)
+        try container.encodeIfPresent(entry, forKey: .entry)
+        try container.encode(permissions, forKey: .permissions)
+        try container.encode(settings, forKey: .settings)
+        try container.encode(actions, forKey: .actions)
+        if hasExplicitHiddenApps || !hiddenApps.isEmpty {
+            try container.encode(hiddenApps, forKey: .hiddenApps)
+        }
     }
 }
 
@@ -1072,6 +1106,7 @@ public struct InstalledPluginRecord: Codable, Sendable, Hashable, Identifiable {
     public var localExecApproved: Bool
     public var approvedPermissions: [String]
     public var pendingUpdate: PluginPendingUpdate?
+    public var hideAppsInFirstSearch: Bool
 
     public init(
         id: String,
@@ -1081,7 +1116,8 @@ public struct InstalledPluginRecord: Codable, Sendable, Hashable, Identifiable {
         isEnabled: Bool = true,
         localExecApproved: Bool = false,
         approvedPermissions: [String] = [],
-        pendingUpdate: PluginPendingUpdate? = nil
+        pendingUpdate: PluginPendingUpdate? = nil,
+        hideAppsInFirstSearch: Bool = true
     ) {
         self.id = id
         self.manifest = manifest
@@ -1091,6 +1127,25 @@ public struct InstalledPluginRecord: Codable, Sendable, Hashable, Identifiable {
         self.localExecApproved = localExecApproved
         self.approvedPermissions = approvedPermissions
         self.pendingUpdate = pendingUpdate
+        self.hideAppsInFirstSearch = hideAppsInFirstSearch
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, manifest, directoryURL, source, isEnabled, localExecApproved, approvedPermissions, pendingUpdate
+        case hideAppsInFirstSearch
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.manifest = try container.decode(PluginManifest.self, forKey: .manifest)
+        self.directoryURL = try container.decode(URL.self, forKey: .directoryURL)
+        self.source = try container.decode(PluginInstallSource.self, forKey: .source)
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        self.localExecApproved = try container.decodeIfPresent(Bool.self, forKey: .localExecApproved) ?? false
+        self.approvedPermissions = try container.decodeIfPresent([String].self, forKey: .approvedPermissions) ?? []
+        self.pendingUpdate = try container.decodeIfPresent(PluginPendingUpdate.self, forKey: .pendingUpdate)
+        self.hideAppsInFirstSearch = try container.decodeIfPresent(Bool.self, forKey: .hideAppsInFirstSearch) ?? true
     }
 }
 

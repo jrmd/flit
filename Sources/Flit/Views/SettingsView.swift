@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import FlitCore
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// User-selectable Flit hummingbird icon style in the macOS menu bar.
 public enum MenuBarIconStyle: String, Sendable, Codable, Hashable, CaseIterable {
@@ -73,9 +74,9 @@ public enum FlitSettingsTab: String, CaseIterable, Identifiable, Sendable {
 
     public var preferredContentHeight: CGFloat {
         switch self {
-        case .general: 525
+        case .general: 615
         case .appearance: 400
-        case .pickers: 500
+        case .pickers: 620
         case .plugins: 560
         case .shortcuts: 590
         case .about: 390
@@ -129,7 +130,7 @@ public enum FlitBrandAssets {
         guard let image = loadPNG(named: primaryName) ?? loadPNG(named: fallbackName) else {
             return nil
         }
-        image.size = NSSize(width: 18, height: 18)
+        image.size = NSSize(width: 20, height: 20)
         image.isTemplate = isTemplate
         return image
     }
@@ -170,6 +171,8 @@ public final class FlitSettingsStore {
         static let defaultPresentationMode = "flit.defaultPresentationMode"
         static let menuBarIconStyle = "flit.menuBarIconStyle"
         static let temperatureUnit = "flit.temperatureUnit"
+        static let appSearchScope = "flit.appSearchScope"
+        static let excludedClipboardApps = "flit.clipboardExcludedApps"
     }
 
     private let defaults = UserDefaults.standard
@@ -184,6 +187,18 @@ public final class FlitSettingsStore {
     public var shortcut: HotkeyShortcut {
         didSet {
             HotkeyManager.shared.updateShortcut(shortcut, defaults: defaults)
+        }
+    }
+
+    public var clipboardShortcut: HotkeyShortcut? {
+        didSet {
+            HotkeyManager.shared.updateShortcut(clipboardShortcut, for: .clipboard, defaults: defaults)
+        }
+    }
+
+    public var emojiShortcut: HotkeyShortcut? {
+        didSet {
+            HotkeyManager.shared.updateShortcut(emojiShortcut, for: .emoji, defaults: defaults)
         }
     }
 
@@ -214,9 +229,27 @@ public final class FlitSettingsStore {
         }
     }
 
+    public var appSearchScope: AppSearchScope {
+        didSet {
+            defaults.set(appSearchScope.rawValue, forKey: Keys.appSearchScope)
+            onAppSearchScopeChanged?(appSearchScope)
+        }
+    }
+
+    public var excludedClipboardApps: [ClipboardExcludedApp] {
+        didSet {
+            if let data = try? JSONEncoder().encode(excludedClipboardApps) {
+                defaults.set(data, forKey: Keys.excludedClipboardApps)
+            }
+            onExcludedClipboardAppsChanged?(excludedClipboardApps)
+        }
+    }
+
     public var onAppearanceChanged: ((AppearancePreference) -> Void)?
     public var onPresentationModeChanged: ((PrototypePresentationMode) -> Void)?
     public var onTemperatureUnitChanged: ((TemperatureUnit) -> Void)?
+    public var onAppSearchScopeChanged: ((AppSearchScope) -> Void)?
+    public var onExcludedClipboardAppsChanged: (([ClipboardExcludedApp]) -> Void)?
 
     private init() {
         if defaults.object(forKey: Keys.hotKeyEnabled) == nil {
@@ -226,6 +259,8 @@ public final class FlitSettingsStore {
         }
 
         self.shortcut = HotkeyShortcut.load(from: defaults)
+        self.clipboardShortcut = HotkeyShortcut.loadOptional(forKey: HotkeySlot.clipboard.userDefaultsKey, from: defaults)
+        self.emojiShortcut = HotkeyShortcut.loadOptional(forKey: HotkeySlot.emoji.userDefaultsKey, from: defaults)
 
         let storedAppearance = defaults.string(forKey: Keys.appearance)
             .flatMap(AppearancePreference.init(rawValue:))
@@ -242,6 +277,17 @@ public final class FlitSettingsStore {
         let storedTemperature = defaults.string(forKey: Keys.temperatureUnit)
             .flatMap(TemperatureUnit.init(rawValue:))
         self.temperatureUnit = storedTemperature ?? .automatic
+
+        let storedScope = defaults.string(forKey: Keys.appSearchScope)
+            .flatMap(AppSearchScope.init(rawValue:))
+        self.appSearchScope = storedScope ?? .firstSearchAndOpen
+
+        if let data = defaults.data(forKey: Keys.excludedClipboardApps),
+           let decoded = try? JSONDecoder().decode([ClipboardExcludedApp].self, from: data) {
+            self.excludedClipboardApps = decoded
+        } else {
+            self.excludedClipboardApps = []
+        }
     }
 }
 
@@ -258,6 +304,7 @@ public struct SettingsView: View {
     let pluginRegistryClient: PluginRegistryClient?
     let pluginSettingsStore: PluginSettingsStore?
     let loadStats: (@Sendable () async -> FlitSettingsStats)?
+    let loadInstalledApps: (@Sendable () async -> [AppIndexProvider.IndexedEntry])?
     let onRebuildIndex: (@Sendable () async -> Int)?
     let onClearUnpinnedClipboard: (@MainActor () -> Void)?
     let onOpenLauncher: (@MainActor () -> Void)?
@@ -265,7 +312,7 @@ public struct SettingsView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
     @State private var locationPermission: (isGranted: Bool, statusText: String) = CoreLocationProvider.locationAuthorizationStatus()
-    @State private var isRecordingShortcut: Bool = false
+    @State private var recordingSlot: HotkeySlot? = nil
     @State private var recordingMonitor: Any?
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var launchAtLoginError: String?
@@ -273,6 +320,7 @@ public struct SettingsView: View {
     @State private var isRebuildingIndex: Bool = false
     @State private var indexFeedback: String?
     @State private var clipboardFeedback: String?
+    @State private var isShowingClipboardAppPicker: Bool = false
 
     public init(
         settings: FlitSettingsStore,
@@ -283,6 +331,7 @@ public struct SettingsView: View {
         pluginRegistryClient: PluginRegistryClient? = nil,
         pluginSettingsStore: PluginSettingsStore? = nil,
         loadStats: (@Sendable () async -> FlitSettingsStats)? = nil,
+        loadInstalledApps: (@Sendable () async -> [AppIndexProvider.IndexedEntry])? = nil,
         onRebuildIndex: (@Sendable () async -> Int)? = nil,
         onClearUnpinnedClipboard: (@MainActor () -> Void)? = nil,
         onOpenLauncher: (@MainActor () -> Void)? = nil
@@ -295,6 +344,7 @@ public struct SettingsView: View {
         self.pluginRegistryClient = pluginRegistryClient
         self.pluginSettingsStore = pluginSettingsStore
         self.loadStats = loadStats
+        self.loadInstalledApps = loadInstalledApps
         self.onRebuildIndex = onRebuildIndex
         self.onClearUnpinnedClipboard = onClearUnpinnedClipboard
         self.onOpenLauncher = onOpenLauncher
@@ -401,8 +451,8 @@ public struct SettingsView: View {
             Section {
                 Toggle(isOn: $settings.hotKeyEnabled) {
                     SettingLabel(
-                        title: "Enable global hotkey",
-                        subtitle: "Summon or dismiss Flit from any app or Space."
+                        title: "Enable global shortcuts",
+                        subtitle: "Summon Flit, Clipboard, or Emojis from any app or Space."
                     )
                 }
 
@@ -410,12 +460,12 @@ public struct SettingsView: View {
                     HStack(spacing: 8) {
                         FlitShortcutField(
                             shortcut: settings.shortcut,
-                            isRecording: isRecordingShortcut
+                            isRecording: recordingSlot == .launcher
                         ) {
-                            if isRecordingShortcut {
+                            if recordingSlot == .launcher {
                                 stopRecording()
                             } else {
-                                startRecording()
+                                startRecording(for: .launcher)
                             }
                         }
 
@@ -454,25 +504,47 @@ public struct SettingsView: View {
                     SettingLabel(title: "Quick preset")
                 }
 
-                if let conflict = hotkeyManager.conflictMessage {
-                    HStack(alignment: .center, spacing: 8) {
-                        Label(conflict, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
+                optionalShortcutRow(
+                    title: "Open Clipboard",
+                    slot: .clipboard,
+                    shortcut: settings.clipboardShortcut,
+                    onClear: {
+                        stopRecording()
+                        settings.clipboardShortcut = nil
+                    }
+                )
 
-                        Spacer(minLength: 6)
+                optionalShortcutRow(
+                    title: "Open Emojis",
+                    slot: .emoji,
+                    shortcut: settings.emojiShortcut,
+                    onClear: {
+                        stopRecording()
+                        settings.emojiShortcut = nil
+                    }
+                )
 
-                        Button("Keyboard Shortcuts…") {
-                            openKeyboardShortcutsSettings()
+                ForEach(HotkeySlot.allCases) { slot in
+                    if let conflict = hotkeyManager.conflictMessage(for: slot) {
+                        HStack(alignment: .center, spacing: 8) {
+                            Label("\(slot.displayName): \(conflict)", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Spacer(minLength: 6)
+
+                            Button("Keyboard Shortcuts…") {
+                                openKeyboardShortcutsSettings()
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
                     }
                 }
             } header: {
-                Text("Shortcut")
+                Text("Shortcuts")
             } footer: {
-                Text("Changes save automatically. Flit listens for the shortcut even when it’s in the background.")
+                Text("Changes save automatically. Flit listens for shortcuts even in the background. Press Delete while recording Clipboard or Emojis to clear.")
             }
 
             Section("Startup") {
@@ -602,7 +674,7 @@ public struct SettingsView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 18, height: 18)
+                    .frame(width: 20, height: 20)
                     .foregroundStyle(.primary)
             } else {
                 Image(systemName: "bird.fill")
@@ -615,7 +687,7 @@ public struct SettingsView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 18, height: 18)
+                    .frame(width: 20, height: 20)
             } else {
                 Image(systemName: "bird.fill")
                     .font(.system(size: 12))
@@ -671,6 +743,22 @@ public struct SettingsView: View {
             }
 
             Section("Application Index") {
+                LabeledContent {
+                    Picker("Show apps in", selection: $settings.appSearchScope) {
+                        ForEach(AppSearchScope.allCases, id: \.self) { scope in
+                            Text(scope.displayName).tag(scope)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                } label: {
+                    SettingLabel(
+                        title: "Show apps in",
+                        subtitle: "Show apps directly in first search, or only inside the Open action."
+                    )
+                }
+
                 LabeledContent("Indexed applications") {
                     HStack(spacing: 8) {
                         Text("\(stats.indexedAppCount)")
@@ -727,10 +815,63 @@ public struct SettingsView: View {
                 } label: {
                     SettingLabel(title: "History")
                 }
+
+                LabeledContent {
+                    Button("Add App…") {
+                        isShowingClipboardAppPicker = true
+                    }
+                    .controlSize(.small)
+                } label: {
+                    SettingLabel(
+                        title: "Hidden apps",
+                        subtitle: "Copies from these apps are ignored and hidden from clipboard history."
+                    )
+                }
+
+                if !settings.excludedClipboardApps.isEmpty {
+                    ForEach(settings.excludedClipboardApps) { app in
+                        HStack(spacing: 9) {
+                            ClipboardAppIconView(app: app)
+                                .frame(width: 20, height: 20)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.name)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .lineLimit(1)
+                                Text(app.bundleIdentifier)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                settings.excludedClipboardApps.removeAll {
+                                    $0.bundleIdentifier.caseInsensitiveCompare(app.bundleIdentifier) == .orderedSame
+                                }
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Stop hiding \(app.name) from clipboard history")
+                            .accessibilityLabel("Remove \(app.name) from hidden clipboard apps")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .sheet(isPresented: $isShowingClipboardAppPicker) {
+            ClipboardExcludedAppPickerSheet(
+                excludedApps: $settings.excludedClipboardApps,
+                loadInstalledApps: loadInstalledApps
+            )
+        }
     }
 
     // MARK: - Tab 4: Plugins
@@ -747,15 +888,23 @@ public struct SettingsView: View {
     // MARK: - Tab 5: Shortcuts
 
     private var shortcutsPane: some View {
-        let navRows: [(keys: [String], description: String)] = [
-            (keycapTokens(for: settings.shortcut), "Toggle Flit launcher"),
-            (["Tab"], "Lock action into dual pill"),
-            (["↵"], "Run action or copy result"),
-            (["⌫"], "Unlock pill or step back"),
-            (["⌘", "G"], "Switch Compact ↔ Rich"),
-            (["⌘", "C"], "Copy clipboard item"),
-            (["Esc"], "Collapse, unlock, or dismiss")
+        var navRows: [(keys: [String], description: String)] = [
+            (keycapTokens(for: settings.shortcut), "Toggle Flit launcher")
         ]
+        if let clipboardShortcut = settings.clipboardShortcut {
+            navRows.append((keycapTokens(for: clipboardShortcut), "Open Clipboard"))
+        }
+        if let emojiShortcut = settings.emojiShortcut {
+            navRows.append((keycapTokens(for: emojiShortcut), "Open Emojis"))
+        }
+        navRows.append(contentsOf: [
+            (keys: ["Tab"], description: "Lock action into dual pill"),
+            (keys: ["↵"], description: "Run action or copy result"),
+            (keys: ["⌫"], description: "Unlock pill or step back"),
+            (keys: ["⌘", "G"], description: "Switch Compact ↔ Rich"),
+            (keys: ["⌘", "C"], description: "Copy clipboard item"),
+            (keys: ["Esc"], description: "Collapse, unlock, or dismiss")
+        ])
 
         let examples: [(query: String, description: String)] = [
             ("antigravity", "Direct app launch"),
@@ -942,9 +1091,46 @@ public struct SettingsView: View {
         }
     }
 
-    private func startRecording() {
+    @ViewBuilder
+    private func optionalShortcutRow(
+        title: LocalizedStringKey,
+        slot: HotkeySlot,
+        shortcut: HotkeyShortcut?,
+        onClear: @escaping () -> Void
+    ) -> some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                FlitOptionalShortcutField(
+                    shortcut: shortcut,
+                    isRecording: recordingSlot == slot
+                ) {
+                    if recordingSlot == slot {
+                        stopRecording()
+                    } else {
+                        startRecording(for: slot)
+                    }
+                }
+
+                Button(action: onClear) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .disabled(shortcut == nil)
+                .opacity(shortcut == nil ? 0.35 : 1.0)
+                .help("Clear shortcut")
+                .accessibilityLabel("Clear shortcut for \(slot.displayName)")
+            }
+        } label: {
+            SettingLabel(title: title)
+        }
+    }
+
+    private func startRecording(for slot: HotkeySlot) {
         stopRecording()
-        isRecordingShortcut = true
+        recordingSlot = slot
         HotkeyManager.shared.pauseForRecording()
 
         recordingMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -957,12 +1143,35 @@ public struct SettingsView: View {
 
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let carbonMods = HotkeyShortcut.carbonModifiers(from: flags)
+
+            if carbonMods == 0,
+               (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete),
+               slot != .launcher {
+                switch slot {
+                case .clipboard:
+                    settings.clipboardShortcut = nil
+                case .emoji:
+                    settings.emojiShortcut = nil
+                case .launcher:
+                    break
+                }
+                stopRecording()
+                return nil
+            }
+
             guard carbonMods != 0 else {
                 return nil
             }
 
             let recorded = HotkeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonMods)
-            settings.shortcut = recorded
+            switch slot {
+            case .launcher:
+                settings.shortcut = recorded
+            case .clipboard:
+                settings.clipboardShortcut = recorded
+            case .emoji:
+                settings.emojiShortcut = recorded
+            }
             stopRecording()
             return nil
         }
@@ -973,8 +1182,8 @@ public struct SettingsView: View {
             NSEvent.removeMonitor(monitor)
             recordingMonitor = nil
         }
-        if isRecordingShortcut {
-            isRecordingShortcut = false
+        if recordingSlot != nil {
+            recordingSlot = nil
             HotkeyManager.shared.resumeAfterRecording()
         }
     }
@@ -1096,6 +1305,286 @@ private struct FlitShortcutField: View {
         if shortcut.carbonModifiers & UInt32(cmdKey) != 0 { result.append("⌘") }
         result.append(HotkeyShortcut.keyName(for: shortcut.keyCode))
         return result
+    }
+}
+
+private struct FlitOptionalShortcutField: View {
+    let shortcut: HotkeyShortcut?
+    let isRecording: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if isRecording {
+                    Text("Press a key…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                } else if let shortcut {
+                    ForEach(Array(tokens(for: shortcut).enumerated()), id: \.offset) { _, token in
+                        FlitKeycapBadge(label: token)
+                    }
+                    Text("Click to change")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text("Not set · Click to record")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isRecording ? Color.accentColor : .clear, lineWidth: 1.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isRecording ? "Recording shortcut, press a key" : "Record optional shortcut")
+        .accessibilityValue(shortcut?.displayString ?? "Not set")
+        .help(isRecording ? "Press a modifier + key combination. Esc cancels, Delete clears." : "Click, then press the shortcut you want.")
+    }
+
+    private func tokens(for shortcut: HotkeyShortcut) -> [String] {
+        var result: [String] = []
+        if shortcut.carbonModifiers & UInt32(controlKey) != 0 { result.append("⌃") }
+        if shortcut.carbonModifiers & UInt32(optionKey) != 0 { result.append("⌥") }
+        if shortcut.carbonModifiers & UInt32(shiftKey) != 0 { result.append("⇧") }
+        if shortcut.carbonModifiers & UInt32(cmdKey) != 0 { result.append("⌘") }
+        result.append(HotkeyShortcut.keyName(for: shortcut.keyCode))
+        return result
+    }
+}
+
+private struct ClipboardAppIconView: View {
+    let app: ClipboardExcludedApp
+
+    var body: some View {
+        if let icon = resolvedIcon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+        } else {
+            Image(systemName: "app.dashed")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var resolvedIcon: NSImage? {
+        if let path = app.path, FileManager.default.fileExists(atPath: path) {
+            return NSWorkspace.shared.icon(forFile: path)
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return nil
+    }
+}
+
+private struct ClipboardExcludedAppPickerSheet: View {
+    @Binding var excludedApps: [ClipboardExcludedApp]
+    let loadInstalledApps: (@Sendable () async -> [AppIndexProvider.IndexedEntry])?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var installedApps: [ClipboardExcludedApp] = []
+    @State private var searchText: String = ""
+    @State private var isLoading: Bool = false
+
+    private var excludedIDs: Set<String> {
+        Set(excludedApps.map { $0.bundleIdentifier.lowercased() })
+    }
+
+    private var filteredApps: [ClipboardExcludedApp] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return installedApps }
+        return installedApps.filter {
+            $0.name.lowercased().contains(query) || $0.bundleIdentifier.lowercased().contains(query)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Hide Apps from Clipboard")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("\(excludedApps.count) selected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                TextField("Search apps…", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            if isLoading && installedApps.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading installed apps…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredApps.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "app.dashed")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.tertiary)
+                    Text(installedApps.isEmpty ? "No apps found." : "No matching apps.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(filteredApps) { app in
+                    let isSelected = excludedIDs.contains(app.bundleIdentifier.lowercased())
+                    Button {
+                        toggle(app)
+                    } label: {
+                        HStack(spacing: 10) {
+                            ClipboardAppIconView(app: app)
+                                .frame(width: 24, height: 24)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.name)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                Text(app.bundleIdentifier)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(Color.accentColor)
+                            } else {
+                                Image(systemName: "circle")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listStyle(.inset)
+            }
+
+            Divider()
+
+            HStack {
+                Button("Choose App File…") {
+                    chooseAppFile()
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("Done") {
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 420, height: 420)
+        .onAppear {
+            loadApps()
+        }
+    }
+
+    private func loadApps() {
+        guard let loadInstalledApps else { return }
+        isLoading = true
+        Task {
+            let entries = await loadInstalledApps()
+            var seen = Set<String>()
+            var mapped: [ClipboardExcludedApp] = []
+            for entry in entries where entry.kind == .app {
+                guard let bid = entry.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !bid.isEmpty else { continue }
+                let key = bid.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                mapped.append(ClipboardExcludedApp(bundleIdentifier: bid, name: entry.name, path: entry.path))
+            }
+            mapped.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            await MainActor.run {
+                self.installedApps = mapped
+                self.isLoading = false
+            }
+        }
+    }
+
+    private func toggle(_ app: ClipboardExcludedApp) {
+        let key = app.bundleIdentifier.lowercased()
+        if let idx = excludedApps.firstIndex(where: { $0.bundleIdentifier.lowercased() == key }) {
+            excludedApps.remove(at: idx)
+        } else {
+            excludedApps.append(app)
+            excludedApps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    private func chooseAppFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.prompt = "Add App"
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let bundle = Bundle(url: url)
+        let bundleID = bundle?.bundleIdentifier
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleIdentifier") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        let app = ClipboardExcludedApp(bundleIdentifier: bundleID, name: name, path: url.path)
+        if !excludedIDs.contains(app.bundleIdentifier.lowercased()) {
+            excludedApps.append(app)
+            excludedApps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
     }
 }
 

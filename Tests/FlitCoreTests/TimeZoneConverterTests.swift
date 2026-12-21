@@ -166,4 +166,27 @@ struct TimeZoneConverterTests {
         #endif
         #expect(avgMs < thresholdMs, "TimeZoneConverterProvider avg query took \(avgMs)ms (limit: \(thresholdMs)ms)")
     }
+
+    @Test("Two-stage Time action does not outrank Lock Screen as an instant result")
+    func timeActionDoesNotOutrankLockScreen() {
+        let tzProvider = TimeZoneConverterProvider(
+            localTimeZoneProvider: { TimeZone(identifier: "America/New_York")! },
+            nowProvider: { Date(timeIntervalSince1970: 1_766_324_400) }
+        )
+        let systemProvider = SystemCommandProvider()
+        let registry = ActionRegistry(providers: [tzProvider, systemProvider])
+
+        let lockMatches = registry.matchActions(query: "lock")
+        #expect(lockMatches.first?.action.id == "system-lock-screen")
+        if let lockIdx = lockMatches.firstIndex(where: { $0.action.id == "system-lock-screen" }),
+           let timeIdx = lockMatches.firstIndex(where: { $0.action.id == TimeZoneConverterProvider.worldTimeActionID }) {
+            #expect(lockIdx < timeIdx)
+        }
+
+        let timeMatches = registry.matchActions(query: "time")
+        #expect(timeMatches.first?.action.id == TimeZoneConverterProvider.worldTimeActionID)
+
+        let inlineMatches = registry.matchActions(query: "3pm pst")
+        #expect(inlineMatches.first?.action.id == TimeZoneConverterProvider.actionID)
+    }
 }

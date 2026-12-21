@@ -360,6 +360,28 @@ public struct PluginsSettingsView: View {
                 PluginPermissionFlow(permissions: record.manifest.permissions)
             }
 
+            // Optional L1 app suppression toggle when plugin replaces built-in apps
+            let hiddenApps = PluginManager.effectiveHiddenApps(for: record.manifest)
+            if !hiddenApps.isEmpty {
+                Toggle(
+                    isOn: Binding(
+                        get: { record.hideAppsInFirstSearch },
+                        set: { pluginManager?.setHideAppsInFirstSearch(id: record.id, $0) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Hide matching apps from first search")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text("Suppresses \(hiddenApps.joined(separator: ", ")) in stage-1 search while keeping them in Open.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .padding(.vertical, 2)
+            }
+
             // Pending update approval banner
             if let pending = record.pendingUpdate {
                 pendingUpdateBanner(record: record, pending: pending)

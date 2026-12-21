@@ -3,6 +3,19 @@ import CoreServices
 import Foundation
 import os
 
+/// Controls where indexed applications appear inside Flit's search flow.
+public enum AppSearchScope: String, Sendable, Codable, Hashable, CaseIterable {
+    case firstSearchAndOpen
+    case openOnly
+
+    public var displayName: String {
+        switch self {
+        case .firstSearchAndOpen: "First Search"
+        case .openOnly: "Open Only"
+        }
+    }
+}
+
 /// Indexes installed macOS applications, currently running apps, and immediate user files/folders
 /// for sub-millisecond fuzzy lookup in Flit's `Open` action and `FinderContextProvider.open-with`.
 ///
@@ -132,6 +145,8 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         var userRecords: [SearchRecord] = []
         var preSortedEmptyTargets: [TargetItem] = []
         var preSortedEmptyAppTargets: [TargetItem] = []
+        var appSearchScope: AppSearchScope = .firstSearchAndOpen
+        var pluginHiddenAppRules: Set<String> = []
         var lastRefreshedAt: Date?
         var isRefreshing: Bool = false
         var needsRefresh: Bool = false
@@ -199,6 +214,8 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         autoRefreshOnInit: Bool = true,
         enableLiveWatching: Bool = true,
         maxUserItemsPerDirectory: Int = 200,
+        appSearchScope: AppSearchScope = .firstSearchAndOpen,
+        pluginHiddenApps: [String] = [],
         openHandler: (@Sendable (URL) async throws -> Void)? = nil
     ) {
         self.appDirectories = appDirectories
@@ -208,7 +225,10 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         self.enableLiveWatching = enableLiveWatching
         self.maxUserItemsPerDirectory = max(0, maxUserItemsPerDirectory)
         self.openHandler = openHandler
-        self.state = OSAllocatedUnfairLock(initialState: IndexState())
+        var initialState = IndexState()
+        initialState.appSearchScope = appSearchScope
+        initialState.pluginHiddenAppRules = Self.normalizeHiddenAppRules(pluginHiddenApps)
+        self.state = OSAllocatedUnfairLock(initialState: initialState)
         self.watcher = OSAllocatedUnfairLock(initialState: WatcherState())
 
         if enableLiveWatching {
@@ -281,19 +301,79 @@ public final class AppIndexProvider: ActionProvider, Sendable {
         return searchSnapshot(query: query, includeUserItems: true, limit: isEmptyQuery ? nil : 60)
     }
 
+    /// Controls whether apps appear in stage-1 first search or only inside `Open` / `Open with`.
+    public var appSearchScope: AppSearchScope {
+        get { state.withLock { $0.appSearchScope } }
+        set { state.withLock { $0.appSearchScope = newValue } }
+    }
+
+    /// Replaces the normalized set of app identifiers/names suppressed from stage-1 search by plugins.
+    public func setPluginHiddenApps(_ identifiers: [String]) {
+        let normalized = Self.normalizeHiddenAppRules(identifiers)
+        state.withLock { $0.pluginHiddenAppRules = normalized }
+    }
+
+    /// Returns the currently active normalized plugin hidden-app rule set.
+    public func pluginHiddenApps() -> Set<String> {
+        state.withLock { $0.pluginHiddenAppRules }
+    }
+
+    /// Exact normalized check against bundle ID, display name, `.app` stem, or absolute path.
+    public static func matchesHiddenAppRule(_ entry: IndexedEntry, rules: Set<String>) -> Bool {
+        guard !rules.isEmpty, entry.kind == .app else { return false }
+        let entryPath = entry.path.lowercased()
+        let entryName = entry.name.lowercased()
+        let entryStem = entry.url.deletingPathExtension().lastPathComponent.lowercased()
+        let entryBundleID = entry.bundleIdentifier?.lowercased()
+
+        for rule in rules {
+            if rule.hasPrefix("/") {
+                if entryPath == rule || entryPath == rule + ".app" {
+                    return true
+                }
+            } else {
+                let stemRule = rule.hasSuffix(".app") ? String(rule.dropLast(4)) : rule
+                if entryBundleID == rule
+                    || entryName == rule
+                    || entryName == stemRule
+                    || entryStem == stemRule {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func normalizeHiddenAppRules(_ identifiers: [String]) -> Set<String> {
+        var normalized = Set<String>()
+        normalized.reserveCapacity(identifiers.count)
+        for raw in identifiers {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !trimmed.isEmpty {
+                normalized.insert(trimmed)
+            }
+        }
+        return normalized
+    }
+
     public func directActions(for query: String, limit: Int) -> [ActionMatch] {
         guard limit > 0 else { return [] }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        let appRecords = state.withLock { $0.appRecords }
-        guard !appRecords.isEmpty else { return [] }
+        let (appRecords, scope, hiddenRules) = state.withLock {
+            ($0.appRecords, $0.appSearchScope, $0.pluginHiddenAppRules)
+        }
+        guard scope == .firstSearchAndOpen, !appRecords.isEmpty else { return [] }
 
         let preparedQuery = FuzzyMatcher.prepareQuery(trimmed)
         var matches: [ActionMatch] = []
         matches.reserveCapacity(min(appRecords.count, limit * 2))
 
         for record in appRecords {
+            if !hiddenRules.isEmpty && Self.matchesHiddenAppRule(record.entry, rules: hiddenRules) {
+                continue
+            }
             guard let directAction = record.baseDirectAction else { continue }
             guard let best = FuzzyMatcher.matchBest(
                 preparedQuery: preparedQuery,

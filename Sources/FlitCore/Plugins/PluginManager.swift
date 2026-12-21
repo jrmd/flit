@@ -43,6 +43,51 @@ public final class PluginManager {
         var approvedPermissions: [String]
         var localExecApproved: Bool
         var pendingUpdate: PluginPendingUpdate?
+        var hideAppsInFirstSearch: Bool = true
+
+        init(
+            isEnabled: Bool,
+            source: PluginInstallSource,
+            approvedPermissions: [String],
+            localExecApproved: Bool,
+            pendingUpdate: PluginPendingUpdate?,
+            hideAppsInFirstSearch: Bool = true
+        ) {
+            self.isEnabled = isEnabled
+            self.source = source
+            self.approvedPermissions = approvedPermissions
+            self.localExecApproved = localExecApproved
+            self.pendingUpdate = pendingUpdate
+            self.hideAppsInFirstSearch = hideAppsInFirstSearch
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case isEnabled, source, approvedPermissions, localExecApproved, pendingUpdate, hideAppsInFirstSearch
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
+            self.source = try container.decode(PluginInstallSource.self, forKey: .source)
+            self.approvedPermissions = try container.decode([String].self, forKey: .approvedPermissions)
+            self.localExecApproved = try container.decode(Bool.self, forKey: .localExecApproved)
+            self.pendingUpdate = try container.decodeIfPresent(PluginPendingUpdate.self, forKey: .pendingUpdate)
+            self.hideAppsInFirstSearch = try container.decodeIfPresent(Bool.self, forKey: .hideAppsInFirstSearch) ?? true
+        }
+    }
+
+    /// Built-in default hidden-app rules for legacy marketplace plugins whose `plugin.json`
+    /// predates the `hiddenApps` manifest field. Explicit `"hiddenApps"` (including `[]`) overrides this.
+    public static let defaultHiddenAppsByPluginID: [String: [String]] = [
+        "system-settings": ["com.apple.systempreferences", "System Settings"]
+    ]
+
+    /// Returns the effective app identifiers/names a plugin asks to hide from stage-1 search.
+    public static func effectiveHiddenApps(for manifest: PluginManifest) -> [String] {
+        if manifest.hasExplicitHiddenApps {
+            return manifest.hiddenApps
+        }
+        return defaultHiddenAppsByPluginID[manifest.id] ?? []
     }
 
     /// Owns `DispatchSource` handles and their debounce task outside main-actor isolation
@@ -133,6 +178,23 @@ public final class PluginManager {
 
     public private(set) var installedPlugins: [InstalledPluginRecord] = []
     public private(set) var lastError: String?
+
+    /// Invoked whenever the effective list of plugin-hidden L1 app identifiers/names changes.
+    public var onHiddenAppsChanged: (([String]) -> Void)?
+
+    /// Deduplicated list of app identifiers/names currently hidden from stage-1 search by enabled plugins.
+    public var activeHiddenApps: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for record in installedPlugins where record.isEnabled && record.hideAppsInFirstSearch {
+            for rule in Self.effectiveHiddenApps(for: record.manifest) {
+                let normalized = rule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+                result.append(rule.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        return result
+    }
 
     private let registry: ActionRegistry
     private let settingsStore: PluginSettingsStore
@@ -232,6 +294,7 @@ public final class PluginManager {
 
         installedPlugins = loadedRecords
         lastError = errors.isEmpty ? nil : errors.joined(separator: "\n")
+        notifyHiddenAppsChanged()
         refreshWatchersIfActive()
     }
 
@@ -249,6 +312,7 @@ public final class PluginManager {
             providersByID.removeValue(forKey: id)
             runtimesByID.removeValue(forKey: id)
             installedPlugins.removeAll { $0.id == id }
+            notifyHiddenAppsChanged()
             refreshWatchersIfActive()
             return
         }
@@ -283,6 +347,7 @@ public final class PluginManager {
             lastError = message
         }
 
+        notifyHiddenAppsChanged()
         refreshWatchersIfActive()
     }
 
@@ -422,7 +487,8 @@ public final class PluginManager {
             source: source,
             approvedPermissions: approvedPermissions,
             localExecApproved: isLocal ? (existing?.localExecApproved ?? false) : false,
-            pendingUpdate: nil
+            pendingUpdate: nil,
+            hideAppsInFirstSearch: existing?.hideAppsInFirstSearch ?? true
         )
         saveState()
 
@@ -458,6 +524,7 @@ public final class PluginManager {
 
         persistedState.removeValue(forKey: id)
         saveState()
+        notifyHiddenAppsChanged()
         refreshWatchersIfActive()
     }
 
@@ -477,10 +544,23 @@ public final class PluginManager {
                 registry.register(provider)
             } else {
                 reloadPlugin(id: id)
+                return
             }
         } else {
             registry.unregister(providerID: PluginActionProvider.providerID(for: id))
         }
+        notifyHiddenAppsChanged()
+    }
+
+    public func setHideAppsInFirstSearch(id: String, _ hidden: Bool) {
+        guard let index = installedPlugins.firstIndex(where: { $0.id == id }) else { return }
+        var updated = installedPlugins[index]
+        updated.hideAppsInFirstSearch = hidden
+        installedPlugins[index] = updated
+
+        updatePersistedState(from: updated)
+        saveState()
+        notifyHiddenAppsChanged()
     }
 
     public func setLocalExecApproved(id: String, _ approved: Bool) {
@@ -576,7 +656,8 @@ public final class PluginManager {
             isEnabled: state?.isEnabled ?? true,
             localExecApproved: isLocal ? (state?.localExecApproved ?? false) : false,
             approvedPermissions: approvedPermissions,
-            pendingUpdate: state?.pendingUpdate
+            pendingUpdate: state?.pendingUpdate,
+            hideAppsInFirstSearch: state?.hideAppsInFirstSearch ?? true
         )
     }
 
@@ -636,8 +717,13 @@ public final class PluginManager {
             source: record.source,
             approvedPermissions: record.approvedPermissions,
             localExecApproved: record.localExecApproved,
-            pendingUpdate: record.pendingUpdate
+            pendingUpdate: record.pendingUpdate,
+            hideAppsInFirstSearch: record.hideAppsInFirstSearch
         )
+    }
+
+    private func notifyHiddenAppsChanged() {
+        onHiddenAppsChanged?(activeHiddenApps)
     }
 
     private func saveState() {
