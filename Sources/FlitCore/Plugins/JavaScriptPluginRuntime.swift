@@ -2,6 +2,7 @@
 import Foundation
 import JavaScriptCore
 import os
+import Security
 
 // MARK: - Host Bridge Protocol
 
@@ -904,6 +905,23 @@ public actor JavaScriptPluginRuntime {
         }
         context.setObject(callCompleteDispatch, forKeyedSubscript: "__flitCallCompleteDispatch" as NSString)
 
+        let randomBytesHex: @convention(block) (Int) -> String? = { count in
+            guard count >= 0 && count <= 65_536 else { return nil }
+            if count == 0 { return "" }
+            var bytes = [UInt8](repeating: 0, count: count)
+            let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+            guard status == errSecSuccess else { return nil }
+            let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+            var utf8: [UInt8] = []
+            utf8.reserveCapacity(count * 2)
+            for byte in bytes {
+                utf8.append(hexDigits[Int(byte >> 4)])
+                utf8.append(hexDigits[Int(byte & 0x0f)])
+            }
+            return String(decoding: utf8, as: UTF8.self)
+        }
+        context.setObject(randomBytesHex, forKeyedSubscript: "__flitRandomBytesHex" as NSString)
+
         // Bootstrap Promise registry, console, and globalThis.flit API.
         context.evaluateScript(Self.bootstrapShimScript, withSourceURL: URL(string: "flit://runtime/bootstrap.js"))
         if let err = lastExceptionBox.withLock({ $0 }) {
@@ -1602,6 +1620,72 @@ public actor JavaScriptPluginRuntime {
         warn: function () { global.__flitLogDispatch("warn", __formatArgs(arguments)); },
         error: function () { global.__flitLogDispatch("error", __formatArgs(arguments)); }
       };
+
+      if (typeof global.crypto !== "object" || !global.crypto || typeof global.crypto.getRandomValues !== "function") {
+        function __isIntegerTypedArray(value) {
+          if (!value || typeof value !== "object" || !ArrayBuffer.isView(value)) {
+            return false;
+          }
+          if (value instanceof DataView) {
+            return false;
+          }
+          return (
+            value instanceof Int8Array ||
+            value instanceof Uint8Array ||
+            value instanceof Uint8ClampedArray ||
+            value instanceof Int16Array ||
+            value instanceof Uint16Array ||
+            value instanceof Int32Array ||
+            value instanceof Uint32Array ||
+            (typeof BigInt64Array !== "undefined" && value instanceof BigInt64Array) ||
+            (typeof BigUint64Array !== "undefined" && value instanceof BigUint64Array)
+          );
+        }
+
+        function __getRandomValues(typedArray) {
+          if (!__isIntegerTypedArray(typedArray)) {
+            throw new TypeError("Expected an integer TypedArray");
+          }
+          const byteLength = typedArray.byteLength;
+          if (byteLength > 65536) {
+            throw new RangeError("QuotaExceededError: requested byteLength exceeds 65536");
+          }
+          if (byteLength > 0) {
+            const hex = global.__flitRandomBytesHex(byteLength);
+            if (typeof hex !== "string" || hex.length !== byteLength * 2) {
+              throw new Error("CSPRNG failed");
+            }
+            const target = new Uint8Array(typedArray.buffer, typedArray.byteOffset, byteLength);
+            for (let i = 0; i < byteLength; i++) {
+              target[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+            }
+          }
+          return typedArray;
+        }
+
+        function __randomUUID() {
+          const buf = new Uint8Array(16);
+          __getRandomValues(buf);
+          buf[6] = (buf[6] & 0x0f) | 0x40;
+          buf[8] = (buf[8] & 0x3f) | 0x80;
+          let hex = "";
+          for (let i = 0; i < 16; i++) {
+            hex += buf[i].toString(16).padStart(2, "0");
+          }
+          return (
+            hex.slice(0, 8) + "-" +
+            hex.slice(8, 12) + "-" +
+            hex.slice(12, 16) + "-" +
+            hex.slice(16, 20) + "-" +
+            hex.slice(20, 32)
+          );
+        }
+
+        global.crypto = {
+          getRandomValues: __getRandomValues,
+          randomUUID: __randomUUID
+        };
+      }
 
       global.flit = {
         fetch: function (url, options) {

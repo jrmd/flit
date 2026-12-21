@@ -1138,6 +1138,103 @@ struct JavaScriptPluginRuntimeTests {
         }
     }
 
+    @Test("Provides SecRandom-backed crypto.getRandomValues and crypto.randomUUID")
+    func cryptoCSPRNG() async throws {
+        let tempDir = try makeTempDirectory(prefix: "flit-jsc-crypto")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let manifest = makeTestManifest(id: "crypto-test", entry: "main.js", permissions: [])
+        let record = makeTestRecord(manifest: manifest, directoryURL: tempDir)
+        let settings = PluginSettingsStore(storageDirectory: tempDir, keychain: InMemoryKeychainStore())
+        let cache = PluginCacheStore(persistenceURL: nil)
+
+        let script = """
+        export async function items(stepId) {
+          const a = new Uint8Array(32);
+          const b = new Uint8Array(32);
+          const retA = crypto.getRandomValues(a);
+          crypto.getRandomValues(b);
+
+          const toHex = (u8) => Array.from(u8).map((x) => x.toString(16).padStart(2, "0")).join("");
+
+          const u32 = new Uint32Array(4);
+          crypto.getRandomValues(u32);
+
+          // Verify subarray with non-zero byteOffset only modifies the slice.
+          const backing = new Uint8Array(12);
+          backing.fill(0xaa);
+          const sub = backing.subarray(4, 8);
+          crypto.getRandomValues(sub);
+          const prefixUntouched = backing[0] === 0xaa && backing[1] === 0xaa && backing[2] === 0xaa && backing[3] === 0xaa;
+          const suffixUntouched = backing[8] === 0xaa && backing[9] === 0xaa && backing[10] === 0xaa && backing[11] === 0xaa;
+          const subChanged = !(sub[0] === 0xaa && sub[1] === 0xaa && sub[2] === 0xaa && sub[3] === 0xaa);
+
+          const rejected = {};
+          try { crypto.getRandomValues(new Float32Array(4)); rejected.float = false; } catch { rejected.float = true; }
+          try { crypto.getRandomValues([1, 2, 3]); rejected.plain = false; } catch { rejected.plain = true; }
+          try { crypto.getRandomValues(new Uint8Array(65537)); rejected.oversized = false; } catch { rejected.oversized = true; }
+
+          const uuid1 = crypto.randomUUID();
+          const uuid2 = crypto.randomUUID();
+
+          return [{
+            id: "result",
+            title: "ok",
+            data: {
+              sameRef: String(retA === a),
+              hexA: toHex(a),
+              hexB: toHex(b),
+              u32NonZero: String(u32[0] !== 0 || u32[1] !== 0 || u32[2] !== 0 || u32[3] !== 0),
+              prefixUntouched: String(prefixUntouched),
+              suffixUntouched: String(suffixUntouched),
+              subChanged: String(subChanged),
+              rejectedFloat: String(rejected.float),
+              rejectedPlain: String(rejected.plain),
+              rejectedOversized: String(rejected.oversized),
+              uuid1,
+              uuid2
+            }
+          }];
+        }
+        """
+
+        let runtime = JavaScriptPluginRuntime(
+            record: record,
+            scriptSource: script,
+            settingsStore: settings,
+            cacheStore: cache,
+            hostBridge: RecordingHostBridge()
+        )
+
+        let response = try await runtime.callItems(stepID: "check", query: "")
+        #expect(response.items.count == 1)
+        let data = response.items[0].data
+
+        #expect(data["sameRef"] == "true")
+        let hexA = data["hexA"] ?? ""
+        let hexB = data["hexB"] ?? ""
+        #expect(hexA.count == 64)
+        #expect(hexB.count == 64)
+        #expect(hexA != String(repeating: "0", count: 64))
+        #expect(hexA != hexB)
+
+        #expect(data["u32NonZero"] == "true")
+        #expect(data["prefixUntouched"] == "true")
+        #expect(data["suffixUntouched"] == "true")
+        #expect(data["subChanged"] == "true")
+
+        #expect(data["rejectedFloat"] == "true")
+        #expect(data["rejectedPlain"] == "true")
+        #expect(data["rejectedOversized"] == "true")
+
+        let uuid1 = data["uuid1"] ?? ""
+        let uuid2 = data["uuid2"] ?? ""
+        let uuidV4Regex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+        #expect(uuid1.wholeMatch(of: uuidV4Regex) != nil)
+        #expect(uuid2.wholeMatch(of: uuidV4Regex) != nil)
+        #expect(uuid1 != uuid2)
+    }
+
     @Test("DefaultPluginHostBridge re-validates HTTP redirects and strips cross-origin auth headers")
     func fetchRedirectValidation() async throws {
         let config = URLSessionConfiguration.ephemeral
