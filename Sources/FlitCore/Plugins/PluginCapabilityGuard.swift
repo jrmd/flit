@@ -30,6 +30,14 @@ public struct PluginCapabilityGuard: Sendable {
     public let source: PluginInstallSource
     public let localExecApproved: Bool
     public let settings: [String: String]
+    public let protectedWritePaths: [URL]
+
+    public static var defaultProtectedWritePaths: [URL] {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return [appSupport.appendingPathComponent("Flit", isDirectory: true)]
+    }
 
     private static let allowedURLOpenSchemes: Set<String> = [
         "http", "https", "mailto", "tel", "sms", "maps", "facetime", "shortcuts",
@@ -51,7 +59,8 @@ public struct PluginCapabilityGuard: Sendable {
         rawPermissions: [String],
         source: PluginInstallSource,
         localExecApproved: Bool,
-        settings: [String: String]
+        settings: [String: String],
+        protectedWritePaths: [URL] = PluginCapabilityGuard.defaultProtectedWritePaths
     ) {
         self.pluginID = pluginID
         self.rawPermissions = rawPermissions
@@ -59,6 +68,14 @@ public struct PluginCapabilityGuard: Sendable {
         self.source = source
         self.localExecApproved = localExecApproved
         self.settings = settings
+        self.protectedWritePaths = protectedWritePaths
+    }
+
+    public static func isAllowedURLOpenURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+            return false
+        }
+        return allowedURLOpenSchemes.contains(scheme)
     }
 
     public func checkURLOpen(_ url: URL) throws {
@@ -69,10 +86,7 @@ public struct PluginCapabilityGuard: Sendable {
                 detail: "Permission 'url:open' is not declared."
             )
         }
-        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
-            throw PluginCapabilityError.invalidURL(url.absoluteString)
-        }
-        guard Self.allowedURLOpenSchemes.contains(scheme) else {
+        guard Self.isAllowedURLOpenURL(url) else {
             throw PluginCapabilityError.invalidURL(url.absoluteString)
         }
     }
@@ -139,6 +153,40 @@ public struct PluginCapabilityGuard: Sendable {
         return canonical
     }
 
+    public func checkImagePreviewPath(_ path: String, pluginDirectory: URL? = nil) throws -> URL {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+            throw PluginCapabilityError.invalidPath(path)
+        }
+
+        let candidateInput: String
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            candidateInput = trimmed
+        } else if let pluginDirectory {
+            candidateInput = pluginDirectory.appendingPathComponent(trimmed).path
+        } else {
+            throw PluginCapabilityError.invalidPath(path)
+        }
+
+        let canonical = try canonicalizePath(candidateInput)
+
+        if let pluginDirectory,
+           let canonicalPluginDir = try? canonicalizePath(pluginDirectory.path),
+           isPath(canonical, containedIn: canonicalPluginDir) {
+            return canonical
+        }
+
+        let allowedScopes = fsReadScopes()
+        guard allowedScopes.contains(where: { isPath(canonical, containedIn: $0) }) else {
+            throw PluginCapabilityError.permissionDenied(
+                pluginID: pluginID,
+                capability: "fs:read",
+                detail: "Image preview path '\(path)' is outside the plugin directory and all allowed 'fs:read' scopes."
+            )
+        }
+        return canonical
+    }
+
     public func checkFSWrite(path: String) throws -> URL {
         let canonical = try canonicalizePath(path)
         let allowedScopes = fsWriteScopes()
@@ -148,6 +196,16 @@ public struct PluginCapabilityGuard: Sendable {
                 capability: "fs:write",
                 detail: "Path '\(path)' is outside all allowed 'fs:write' scopes."
             )
+        }
+        for protectedURL in protectedWritePaths {
+            if let canonicalProtected = try? canonicalizePath(protectedURL.path),
+               isPath(canonical, containedIn: canonicalProtected) {
+                throw PluginCapabilityError.permissionDenied(
+                    pluginID: pluginID,
+                    capability: "fs:write",
+                    detail: "Path '\(path)' is inside a protected Flit directory."
+                )
+            }
         }
         return canonical
     }
@@ -282,7 +340,7 @@ public struct PluginCapabilityGuard: Sendable {
         }
 
         let combinedPath = resolvedSegments.isEmpty ? "/" : "/" + resolvedSegments.joined(separator: "/")
-        return URL(fileURLWithPath: combinedPath).resolvingSymlinksInPath().standardizedFileURL
+        return URL(fileURLWithPath: combinedPath)
     }
 
     private func isPath(_ candidate: URL, containedIn root: URL) -> Bool {

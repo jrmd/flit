@@ -188,7 +188,7 @@ public final class PluginManager {
                 at: pluginsDirectory,
                 includingPropertiesForKeys: [.isDirectoryKey],
                 options: [.skipsHiddenFiles]
-            )
+            ).sorted { $0.lastPathComponent < $1.lastPathComponent }
         } catch {
             lastError = "Failed to scan plugins directory: \(error.localizedDescription)"
             installedPlugins = []
@@ -236,6 +236,11 @@ public final class PluginManager {
     }
 
     public func reloadPlugin(id: String) {
+        guard Self.isSafePluginID(id) else {
+            lastError = PluginManagerError.invalidPluginID(id).localizedDescription
+            return
+        }
+
         let folderURL = directoryURL(for: id)
         let manifestURL = folderURL.appendingPathComponent("plugin.json", isDirectory: false)
 
@@ -259,13 +264,6 @@ public final class PluginManager {
                 runtimesByID.removeValue(forKey: record.id)
             }
 
-            if record.id != id {
-                registry.unregister(providerID: PluginActionProvider.providerID(for: id))
-                providersByID.removeValue(forKey: id)
-                runtimesByID.removeValue(forKey: id)
-                installedPlugins.removeAll { $0.id == id }
-            }
-
             upsertRecord(record)
 
             if record.isEnabled {
@@ -276,6 +274,10 @@ public final class PluginManager {
 
             lastError = nil
         } catch {
+            registry.unregister(providerID: PluginActionProvider.providerID(for: id))
+            providersByID.removeValue(forKey: id)
+            runtimesByID.removeValue(forKey: id)
+            installedPlugins.removeAll { $0.id == id }
             let message = "Failed to reload plugin '\(id)': \(error.localizedDescription)"
             logger.error("\(message, privacy: .public)")
             lastError = message
@@ -547,6 +549,14 @@ public final class PluginManager {
         let data = try Data(contentsOf: manifestURL)
         let manifest = try JSONDecoder().decode(PluginManifest.self, from: data)
 
+        guard Self.isSafePluginID(manifest.id) else {
+            throw PluginManagerError.invalidPluginID(manifest.id)
+        }
+        let folderName = folderURL.lastPathComponent
+        guard manifest.id == folderName else {
+            throw PluginManagerError.manifestIDMismatch(expected: folderName, actual: manifest.id)
+        }
+
         let state = persistedState[manifest.id]
         let source = state?.source ?? .local
         let isLocal: Bool = {
@@ -571,6 +581,7 @@ public final class PluginManager {
     }
 
     private func buildProvider(for record: InstalledPluginRecord) throws -> PluginActionProvider {
+        let protectedPaths = PluginCapabilityGuard.defaultProtectedWritePaths + [pluginsDirectory, stateFileURL]
         let runtime: JavaScriptPluginRuntime?
         if let entry = record.manifest.entry, !entry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             guard Self.isSafeRelativePath(entry) else {
@@ -589,7 +600,8 @@ public final class PluginManager {
                 scriptSource: scriptSource,
                 settingsStore: settingsStore,
                 cacheStore: cacheStore,
-                hostBridge: hostBridge
+                hostBridge: hostBridge,
+                protectedWritePaths: protectedPaths
             )
         } else {
             runtime = nil
@@ -600,7 +612,8 @@ public final class PluginManager {
             runtime: runtime,
             settingsStore: settingsStore,
             cacheStore: cacheStore,
-            hostBridge: hostBridge
+            hostBridge: hostBridge,
+            protectedWritePaths: protectedPaths
         )
     }
 

@@ -20,12 +20,31 @@ public protocol PluginHostBridge: Sendable {
         headers: [String: String],
         body: String?
     ) async throws -> (status: Int, headers: [String: String], body: String)
+    func fetch(
+        url: URL,
+        method: String,
+        headers: [String: String],
+        body: String?,
+        validateRedirect: (@Sendable (URL) throws -> Void)?
+    ) async throws -> (status: Int, headers: [String: String], body: String)
     func execLocal(
         executable: String,
         arguments: [String],
         cwd: String?
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String)
     func log(level: String, message: String) async
+}
+
+public extension PluginHostBridge {
+    func fetch(
+        url: URL,
+        method: String,
+        headers: [String: String],
+        body: String?,
+        validateRedirect: (@Sendable (URL) throws -> Void)?
+    ) async throws -> (status: Int, headers: [String: String], body: String) {
+        try await fetch(url: url, method: method, headers: headers, body: body)
+    }
 }
 
 // MARK: - Default macOS Host Bridge
@@ -35,8 +54,11 @@ public protocol PluginHostBridge: Sendable {
 public struct DefaultPluginHostBridge: PluginHostBridge, Sendable {
     private static let logger = Logger(subsystem: "com.flit.launcher", category: "PluginJS")
     private static let defaultFetchTimeout: TimeInterval = 15.0
+    private let urlSession: URLSession
 
-    public init() {}
+    public init(urlSession: URLSession = .shared) {
+        self.urlSession = urlSession
+    }
 
     public func openURL(_ url: URL) async throws {
         let opened = await MainActor.run {
@@ -107,26 +129,82 @@ public struct DefaultPluginHostBridge: PluginHostBridge, Sendable {
         headers: [String: String],
         body: String?
     ) async throws -> (status: Int, headers: [String: String], body: String) {
-        var request = URLRequest(url: url, timeoutInterval: Self.defaultFetchTimeout)
-        request.httpMethod = method.uppercased()
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        if let body {
-            request.httpBody = body.data(using: .utf8)
+        try await fetch(url: url, method: method, headers: headers, body: body, validateRedirect: nil)
+    }
+
+    public func fetch(
+        url: URL,
+        method: String,
+        headers: [String: String],
+        body: String?,
+        validateRedirect: (@Sendable (URL) throws -> Void)?
+    ) async throws -> (status: Int, headers: [String: String], body: String) {
+        let maxRedirects = 10
+        let sensitiveHeaders: Set<String> = ["authorization", "cookie", "proxy-authorization"]
+        let delegate = DisableRedirectsDelegate()
+
+        var currentURL = url
+        var currentMethod = method.uppercased()
+        var currentHeaders = headers
+        var currentBody = body
+
+        for redirectCount in 0...maxRedirects {
+            var request = URLRequest(url: currentURL, timeoutInterval: Self.defaultFetchTimeout)
+            request.httpMethod = currentMethod
+            for (key, value) in currentHeaders {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            if let currentBody {
+                request.httpBody = currentBody.data(using: .utf8)
+            }
+
+            let (data, response) = try await urlSession.data(for: request, delegate: delegate)
+            guard let http = response as? HTTPURLResponse else {
+                throw JavaScriptPluginError.invalidResponse("Non-HTTP response for \(currentURL.absoluteString)")
+            }
+
+            var responseHeaders: [String: String] = [:]
+            for (key, value) in http.allHeaderFields {
+                responseHeaders[String(describing: key).lowercased()] = String(describing: value)
+            }
+
+            let isRedirect = (http.statusCode == 301 || http.statusCode == 302 || http.statusCode == 303 || http.statusCode == 307 || http.statusCode == 308)
+            if isRedirect, let location = responseHeaders["location"]?.trimmingCharacters(in: .whitespacesAndNewlines), !location.isEmpty {
+                guard redirectCount < maxRedirects else {
+                    throw JavaScriptPluginError.invalidResponse("Too many HTTP redirects.")
+                }
+                guard let nextURL = URL(string: location, relativeTo: currentURL)?.absoluteURL else {
+                    throw PluginCapabilityError.invalidURL(location)
+                }
+                if let validateRedirect {
+                    try validateRedirect(nextURL)
+                }
+
+                let isCrossOrigin = currentURL.scheme?.lowercased() != nextURL.scheme?.lowercased()
+                    || currentURL.host?.lowercased() != nextURL.host?.lowercased()
+                    || currentURL.port != nextURL.port
+                if isCrossOrigin {
+                    currentHeaders = currentHeaders.filter { !sensitiveHeaders.contains($0.key.lowercased()) }
+                }
+
+                if http.statusCode == 303 || ((http.statusCode == 301 || http.statusCode == 302) && currentMethod != "GET" && currentMethod != "HEAD") {
+                    currentMethod = "GET"
+                    currentBody = nil
+                    currentHeaders = currentHeaders.filter { key, _ in
+                        let lower = key.lowercased()
+                        return lower != "content-length" && lower != "content-type"
+                    }
+                }
+
+                currentURL = nextURL
+                continue
+            }
+
+            let bodyString = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            return (status: http.statusCode, headers: responseHeaders, body: bodyString)
         }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw JavaScriptPluginError.invalidResponse("Non-HTTP response for \(url.absoluteString)")
-        }
-
-        var responseHeaders: [String: String] = [:]
-        for (key, value) in http.allHeaderFields {
-            responseHeaders[String(describing: key).lowercased()] = String(describing: value)
-        }
-        let bodyString = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        return (status: http.statusCode, headers: responseHeaders, body: bodyString)
+        throw JavaScriptPluginError.invalidResponse("Too many HTTP redirects.")
     }
 
     public func execLocal(
@@ -217,6 +295,18 @@ public struct DefaultPluginHostBridge: PluginHostBridge, Sendable {
     }
 }
 
+private final class DisableRedirectsDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 private final class LockedDataBuffer: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: Data())
 
@@ -279,6 +369,7 @@ public actor JavaScriptPluginRuntime {
     private let cacheStore: PluginCacheStore
     private let hostBridge: any PluginHostBridge
     private let defaultTimeoutSeconds: TimeInterval
+    private let protectedWritePaths: [URL]
 
     private var activeContext: ActiveContext?
     private var nextCallID: UInt64 = 1
@@ -290,7 +381,8 @@ public actor JavaScriptPluginRuntime {
         settingsStore: PluginSettingsStore,
         cacheStore: PluginCacheStore,
         hostBridge: any PluginHostBridge = DefaultPluginHostBridge(),
-        defaultTimeoutSeconds: TimeInterval = 5.0
+        defaultTimeoutSeconds: TimeInterval = 5.0,
+        protectedWritePaths: [URL] = PluginCapabilityGuard.defaultProtectedWritePaths
     ) {
         self.record = record
         self.scriptSource = scriptSource
@@ -298,6 +390,7 @@ public actor JavaScriptPluginRuntime {
         self.cacheStore = cacheStore
         self.hostBridge = hostBridge
         self.defaultTimeoutSeconds = max(0.05, defaultTimeoutSeconds)
+        self.protectedWritePaths = protectedWritePaths
     }
 
     // MARK: - Public Lifecycle & Entrypoints
@@ -946,10 +1039,11 @@ public actor JavaScriptPluginRuntime {
         let settings = settingsStore.allValues(for: record.manifest)
         return PluginCapabilityGuard(
             pluginID: record.id,
-            rawPermissions: record.manifest.permissions,
+            rawPermissions: record.approvedPermissions,
             source: record.source,
             localExecApproved: record.localExecApproved,
-            settings: settings
+            settings: settings,
+            protectedWritePaths: protectedWritePaths
         )
     }
 
@@ -1090,7 +1184,15 @@ public actor JavaScriptPluginRuntime {
             body = nil
         }
 
-        let response = try await hostBridge.fetch(url: url, method: method, headers: headers, body: body)
+        let response = try await hostBridge.fetch(
+            url: url,
+            method: method,
+            headers: headers,
+            body: body,
+            validateRedirect: { redirectedURL in
+                try guardChecker.checkFetch(url: redirectedURL)
+            }
+        )
         let payload: [String: Any] = [
             "status": response.status,
             "headers": response.headers,

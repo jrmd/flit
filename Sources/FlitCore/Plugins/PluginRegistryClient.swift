@@ -265,15 +265,17 @@ public struct PluginRegistryClient: Sendable {
         }
 
         let expected = entry.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !expected.isEmpty {
-            let actual = Self.computeBundleSHA256(files: downloaded)
-            guard actual == expected else {
-                throw PluginRegistryError.checksumMismatch(
-                    pluginID: entry.id,
-                    expected: expected,
-                    actual: actual
-                )
-            }
+        guard expected.count == 64, expected.allSatisfy(\.isHexDigit) else {
+            throw PluginRegistryError.downloadFailed("Plugin '\(entry.id)' is missing a valid SHA-256 checksum")
+        }
+
+        let actual = Self.computeBundleSHA256(files: downloaded)
+        guard actual == expected else {
+            throw PluginRegistryError.checksumMismatch(
+                pluginID: entry.id,
+                expected: expected,
+                actual: actual
+            )
         }
 
         return downloaded
@@ -308,8 +310,20 @@ public struct PluginRegistryClient: Sendable {
         into manager: PluginManager
     ) async throws -> InstalledPluginRecord {
         let files = try await downloadFiles(for: entry, baseURL: baseURL)
-        let expected = entry.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let verifiedSHA = expected.isEmpty ? Self.computeBundleSHA256(files: files) : expected
+        guard let manifestData = files["plugin.json"],
+              let manifest = try? JSONDecoder().decode(PluginManifest.self, from: manifestData) else {
+            throw PluginRegistryError.downloadFailed("Plugin '\(entry.id)' is missing a valid plugin.json manifest")
+        }
+
+        let declaredPermissions = Set(manifest.permissions)
+        let registryPermissions = Set(entry.permissions)
+        guard declaredPermissions.isSubset(of: registryPermissions) else {
+            throw PluginRegistryError.downloadFailed(
+                "Plugin '\(entry.id)' manifest requests permissions not listed in registry entry"
+            )
+        }
+
+        let verifiedSHA = entry.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         return try manager.installPlugin(
             id: entry.id,
@@ -352,14 +366,20 @@ public struct PluginRegistryClient: Sendable {
                 continue
             }
 
-            let addedPermissions = Set(entry.permissions)
-                .subtracting(record.approvedPermissions)
-                .sorted()
-
             do {
                 let files = try await downloadFiles(for: entry, baseURL: indexBaseURL)
-                let expected = entry.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let verifiedSHA = expected.isEmpty ? Self.computeBundleSHA256(files: files) : expected
+                guard let manifestData = files["plugin.json"],
+                      let downloadedManifest = try? JSONDecoder().decode(PluginManifest.self, from: manifestData) else {
+                    throw PluginRegistryError.downloadFailed(
+                        "Plugin '\(entry.id)' update is missing a valid plugin.json manifest"
+                    )
+                }
+
+                let verifiedSHA = entry.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let requestedPermissions = Set(entry.permissions).union(downloadedManifest.permissions)
+                let addedPermissions = requestedPermissions
+                    .subtracting(record.approvedPermissions)
+                    .sorted()
 
                 if addedPermissions.isEmpty {
                     _ = try manager.installPlugin(
@@ -477,13 +497,8 @@ public struct PluginRegistryClient: Sendable {
         }
 
         if let parsed = URL(string: trimmed), let scheme = parsed.scheme?.lowercased() {
-            guard scheme == "https" || scheme == "http" || scheme == "file" else {
+            guard scheme == "https", parsed.host != nil else {
                 throw PluginRegistryError.invalidRegistryURL(rawTarget)
-            }
-            if scheme == "http" || scheme == "https" {
-                guard parsed.host != nil else {
-                    throw PluginRegistryError.invalidRegistryURL(rawTarget)
-                }
             }
             return parsed
         }
@@ -492,8 +507,7 @@ public struct PluginRegistryClient: Sendable {
         guard let resolved = URL(string: normalizedPath, relativeTo: baseURL)?.absoluteURL else {
             throw PluginRegistryError.invalidRegistryURL(rawTarget)
         }
-        guard let scheme = resolved.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" || scheme == "file" else {
+        guard resolved.scheme?.lowercased() == "https", resolved.host != nil else {
             throw PluginRegistryError.invalidRegistryURL(resolved.absoluteString)
         }
         return resolved

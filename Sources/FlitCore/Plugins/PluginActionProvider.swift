@@ -11,6 +11,7 @@ public final class PluginActionProvider: ActionProvider, Sendable {
     public let settingsStore: PluginSettingsStore
     public let cacheStore: PluginCacheStore
     public let hostBridge: any PluginHostBridge
+    public let protectedWritePaths: [URL]
     public let id: String
 
     private let manifest: PluginManifest
@@ -40,7 +41,8 @@ public final class PluginActionProvider: ActionProvider, Sendable {
         runtime: JavaScriptPluginRuntime? = nil,
         settingsStore: PluginSettingsStore,
         cacheStore: PluginCacheStore,
-        hostBridge: any PluginHostBridge = DefaultPluginHostBridge()
+        hostBridge: any PluginHostBridge = DefaultPluginHostBridge(),
+        protectedWritePaths: [URL] = PluginCapabilityGuard.defaultProtectedWritePaths
     ) {
         self.record = record
         // Enforce Tier-1 invariant: never keep a JS runtime for a manifest without `entry`.
@@ -48,6 +50,7 @@ public final class PluginActionProvider: ActionProvider, Sendable {
         self.settingsStore = settingsStore
         self.cacheStore = cacheStore
         self.hostBridge = hostBridge
+        self.protectedWritePaths = protectedWritePaths
         self.id = Self.providerID(for: record.id)
         self.manifest = record.manifest
 
@@ -620,7 +623,8 @@ public final class PluginActionProvider: ActionProvider, Sendable {
             rawPermissions: record.approvedPermissions,
             source: record.source,
             localExecApproved: record.localExecApproved,
-            settings: resolvedSettings
+            settings: resolvedSettings,
+            protectedWritePaths: protectedWritePaths
         )
     }
 
@@ -752,11 +756,40 @@ public final class PluginActionProvider: ActionProvider, Sendable {
                 query: query,
                 contextData: [:]
             )
+            let guardChecker = makeCapabilityGuard()
+            var deniedPreviewPaths: [String] = []
             let resolvedView = viewOverride ?? response.view
             var mapped = response.items.map { dto -> TargetItem in
                 var itemData = dto.data
                 if itemData["query"] == nil, !query.isEmpty {
                     itemData["query"] = query
+                }
+                let validatedPreview: PluginPreviewSpec?
+                if let preview = dto.preview, preview.type == .imagePath {
+                    do {
+                        let canonicalURL = try guardChecker.checkImagePreviewPath(
+                            preview.content,
+                            pluginDirectory: record.directoryURL
+                        )
+                        validatedPreview = PluginPreviewSpec(
+                            type: preview.type,
+                            title: preview.title,
+                            content: canonicalURL.path,
+                            language: preview.language,
+                            metadata: preview.metadata
+                        )
+                    } catch {
+                        deniedPreviewPaths.append(preview.content)
+                        validatedPreview = PluginPreviewSpec(
+                            type: preview.type,
+                            title: preview.title,
+                            content: "",
+                            language: preview.language,
+                            metadata: preview.metadata
+                        )
+                    }
+                } else {
+                    validatedPreview = dto.preview
                 }
                 let payload = PluginItemPayload(
                     pluginID: record.id,
@@ -767,7 +800,7 @@ public final class PluginActionProvider: ActionProvider, Sendable {
                     pushTitle: dto.pushTitle,
                     pushPlaceholder: dto.pushPlaceholder,
                     urlTemplate: nil,
-                    preview: dto.preview,
+                    preview: validatedPreview,
                     secondaryActions: dto.secondaryActions,
                     form: response.form,
                     viewKind: resolvedView
@@ -782,6 +815,13 @@ public final class PluginActionProvider: ActionProvider, Sendable {
                         pluginDirectory: record.directoryURL
                     ),
                     payload: .pluginItem(payload)
+                )
+            }
+
+            for deniedPath in deniedPreviewPaths {
+                await hostBridge.log(
+                    level: "warn",
+                    message: "Plugin '\(record.id)' denied unauthorized image preview path: '\(deniedPath)'"
                 )
             }
 

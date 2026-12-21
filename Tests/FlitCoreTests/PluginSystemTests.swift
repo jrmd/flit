@@ -1,6 +1,55 @@
 import Foundation
+import os
 import Testing
 @testable import FlitCore
+
+// MARK: - Redirect Stub URLProtocol
+
+private final class StubRedirectURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) -> (statusCode: Int, headers: [String: String], body: Data)
+
+    private static let handlerLock = OSAllocatedUnfairLock<Handler?>(initialState: nil)
+    private static let requestsLock = OSAllocatedUnfairLock<[URLRequest]>(initialState: [])
+
+    static func install(_ handler: @escaping Handler) {
+        requestsLock.withLock { $0 = [] }
+        handlerLock.withLock { $0 = handler }
+    }
+
+    static func reset() {
+        handlerLock.withLock { $0 = nil }
+        requestsLock.withLock { $0 = [] }
+    }
+
+    static var recordedRequests: [URLRequest] {
+        requestsLock.withLock { $0 }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.requestsLock.withLock { $0.append(request) }
+        guard let handler = Self.handlerLock.withLock({ $0 }),
+              let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let result = handler(request)
+        if let response = HTTPURLResponse(
+            url: url,
+            statusCode: result.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: result.headers
+        ) {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
+        client?.urlProtocol(self, didLoad: result.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
 
 // MARK: - Test Utilities
 
@@ -800,6 +849,99 @@ struct PluginCapabilityGuardTests {
         #expect(throws: PluginCapabilityError.self) {
             try guardObj.checkURLOpen(URL(string: "file:///etc/passwd")!)
         }
+
+        #expect(PluginCapabilityGuard.isAllowedURLOpenURL(URL(string: "https://flit-launcher.com")!) == true)
+        #expect(PluginCapabilityGuard.isAllowedURLOpenURL(URL(string: "file:///etc/passwd")!) == false)
+        #expect(PluginCapabilityGuard.isAllowedURLOpenURL(URL(string: "javascript:alert(1)")!) == false)
+        #expect(PluginCapabilityGuard.isAllowedURLOpenURL(URL(string: "smb://server/share")!) == false)
+        #expect(PluginCapabilityGuard.isAllowedURLOpenURL(URL(string: "evilscheme://payload")!) == false)
+    }
+
+    @Test("checkImagePreviewPath allows pluginDir or fs:read scope and blocks escapes")
+    func imagePreviewPathAuthorization() throws {
+        let tempRoot = try makeTempDirectory(prefix: "flit-preview-auth")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let pluginDir = tempRoot.appendingPathComponent("plugin", isDirectory: true)
+        let allowedDir = tempRoot.appendingPathComponent("allowed", isDirectory: true)
+        let outsideDir = tempRoot.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: allowedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        let pluginImage = pluginDir.appendingPathComponent("icon.png")
+        let allowedImage = allowedDir.appendingPathComponent("pic.png")
+        let outsideImage = outsideDir.appendingPathComponent("secret.png")
+        try Data([0x89, 0x50]).write(to: pluginImage)
+        try Data([0x89, 0x50]).write(to: allowedImage)
+        try Data([0x89, 0x50]).write(to: outsideImage)
+
+        let escapeLink = pluginDir.appendingPathComponent("escape.png")
+        try FileManager.default.createSymbolicLink(at: escapeLink, withDestinationURL: outsideImage)
+
+        let guardObj = PluginCapabilityGuard(
+            pluginID: "preview-test",
+            rawPermissions: ["fs:read:\(allowedDir.path)"],
+            source: .marketplace(sha256: "abc"),
+            localExecApproved: false,
+            settings: [:]
+        )
+
+        let resolvedPlugin = try guardObj.checkImagePreviewPath(pluginImage.path, pluginDirectory: pluginDir)
+        #expect(resolvedPlugin.lastPathComponent == pluginImage.lastPathComponent)
+        #expect(resolvedPlugin.path == pluginImage.resolvingSymlinksInPath().standardizedFileURL.path || resolvedPlugin.path == "/private" + pluginImage.standardizedFileURL.path)
+
+        let resolvedRelative = try guardObj.checkImagePreviewPath("icon.png", pluginDirectory: pluginDir)
+        #expect(resolvedRelative.path == resolvedPlugin.path)
+
+        let resolvedAllowed = try guardObj.checkImagePreviewPath(allowedImage.path, pluginDirectory: pluginDir)
+        #expect(resolvedAllowed.lastPathComponent == allowedImage.lastPathComponent)
+        #expect(resolvedAllowed.path == allowedImage.resolvingSymlinksInPath().standardizedFileURL.path || resolvedAllowed.path == "/private" + allowedImage.standardizedFileURL.path)
+
+        #expect(throws: PluginCapabilityError.self) {
+            _ = try guardObj.checkImagePreviewPath(outsideImage.path, pluginDirectory: pluginDir)
+        }
+        #expect(throws: PluginCapabilityError.self) {
+            _ = try guardObj.checkImagePreviewPath(escapeLink.path, pluginDirectory: pluginDir)
+        }
+    }
+
+    @Test("checkFSWrite blocks writes into protected Flit directories even via symlink")
+    func protectedWritePathGuard() throws {
+        let tempRoot = try makeTempDirectory(prefix: "flit-protected-write")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let flitDir = tempRoot.appendingPathComponent("FlitAppSupport", isDirectory: true)
+        let pluginsDir = flitDir.appendingPathComponent("Plugins", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginsDir, withIntermediateDirectories: true)
+
+        let stateFile = flitDir.appendingPathComponent("plugins-state.json")
+        let linkToState = tempRoot.appendingPathComponent("state-link.json")
+        try FileManager.default.createSymbolicLink(at: linkToState, withDestinationURL: stateFile)
+
+        let normalFile = tempRoot.appendingPathComponent("user-note.md")
+
+        let guardObj = PluginCapabilityGuard(
+            pluginID: "writer",
+            rawPermissions: ["fs:write:\(tempRoot.path)"],
+            source: .marketplace(sha256: "abc"),
+            localExecApproved: false,
+            settings: [:],
+            protectedWritePaths: [pluginsDir, stateFile]
+        )
+
+        let allowedURL = try guardObj.checkFSWrite(path: normalFile.path)
+        #expect(allowedURL.path == normalFile.resolvingSymlinksInPath().standardizedFileURL.path || allowedURL.path == "/private" + normalFile.standardizedFileURL.path)
+
+        #expect(throws: PluginCapabilityError.self) {
+            _ = try guardObj.checkFSWrite(path: pluginsDir.appendingPathComponent("evil/plugin.json").path)
+        }
+        #expect(throws: PluginCapabilityError.self) {
+            _ = try guardObj.checkFSWrite(path: stateFile.path)
+        }
+        #expect(throws: PluginCapabilityError.self) {
+            _ = try guardObj.checkFSWrite(path: linkToState.path)
+        }
     }
 }
 
@@ -944,6 +1086,131 @@ struct JavaScriptPluginRuntimeTests {
                 Issue.record("Unexpected JavaScriptPluginError: \(error)")
             }
         }
+    }
+
+    @Test("JS runtime enforces approvedPermissions instead of manifest.permissions")
+    func enforcesApprovedPermissionsOnly() async throws {
+        let tempDir = try makeTempDirectory(prefix: "flit-jsc-approved-only")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let secretFile = tempDir.appendingPathComponent("secret.txt")
+        try Data("top-secret".utf8).write(to: secretFile)
+
+        let manifest = makeTestManifest(
+            id: "escalate",
+            entry: "main.js",
+            permissions: ["fs:read:\(tempDir.path)", "clipboard:read"]
+        )
+        let record = makeTestRecord(
+            manifest: manifest,
+            directoryURL: tempDir,
+            source: .marketplace(sha256: "abc"),
+            approvedPermissions: []
+        )
+        let settings = PluginSettingsStore(storageDirectory: tempDir, keychain: InMemoryKeychainStore())
+        let cache = PluginCacheStore(persistenceURL: nil)
+        let bridge = RecordingHostBridge()
+
+        let script = """
+        export async function items(stepId) {
+          if (stepId === "read") {
+            const text = await flit.fs.read(\(String(reflecting: secretFile.path)));
+            return [{ id: "1", title: text }];
+          }
+          const clip = await flit.clipboard.read();
+          return [{ id: "2", title: clip }];
+        }
+        """
+
+        let runtime = JavaScriptPluginRuntime(
+            record: record,
+            scriptSource: script,
+            settingsStore: settings,
+            cacheStore: cache,
+            hostBridge: bridge
+        )
+
+        await #expect(throws: (any Error).self) {
+            _ = try await runtime.callItems(stepID: "read", query: "")
+        }
+        await #expect(throws: (any Error).self) {
+            _ = try await runtime.callItems(stepID: "clip", query: "")
+        }
+    }
+
+    @Test("DefaultPluginHostBridge re-validates HTTP redirects and strips cross-origin auth headers")
+    func fetchRedirectValidation() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubRedirectURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let bridge = DefaultPluginHostBridge(urlSession: session)
+        defer { StubRedirectURLProtocol.reset() }
+
+        let guardObj = PluginCapabilityGuard(
+            pluginID: "fetcher",
+            rawPermissions: ["fetch:api.example.com", "fetch:cdn.example.com"],
+            source: .marketplace(sha256: "abc"),
+            localExecApproved: false,
+            settings: [:]
+        )
+
+        // 1. Disallowed host redirect must be blocked before contacting target.
+        StubRedirectURLProtocol.install { req in
+            if req.url?.host == "api.example.com" {
+                return (302, ["Location": "https://evil.example.net/steal"], Data())
+            }
+            return (200, [:], Data("stolen".utf8))
+        }
+        await #expect(throws: PluginCapabilityError.self) {
+            _ = try await bridge.fetch(
+                url: URL(string: "https://api.example.com/start")!,
+                method: "GET",
+                headers: ["Authorization": "Bearer secret"],
+                body: nil,
+                validateRedirect: { try guardObj.checkFetch(url: $0) }
+            )
+        }
+        #expect(StubRedirectURLProtocol.recordedRequests.map { $0.url?.host } == ["api.example.com"])
+
+        // 2. HTTPS -> HTTP downgrade redirect must be blocked before contacting target.
+        StubRedirectURLProtocol.install { req in
+            if req.url?.scheme == "https" {
+                return (302, ["Location": "http://api.example.com/downgrade"], Data())
+            }
+            return (200, [:], Data("downgraded".utf8))
+        }
+        await #expect(throws: PluginCapabilityError.invalidURL("http://api.example.com/downgrade")) {
+            _ = try await bridge.fetch(
+                url: URL(string: "https://api.example.com/start")!,
+                method: "GET",
+                headers: [:],
+                body: nil,
+                validateRedirect: { try guardObj.checkFetch(url: $0) }
+            )
+        }
+        #expect(StubRedirectURLProtocol.recordedRequests.count == 1)
+
+        // 3. Allowed cross-origin redirect succeeds and strips Authorization / Cookie headers.
+        StubRedirectURLProtocol.install { req in
+            if req.url?.host == "api.example.com" {
+                return (302, ["Location": "https://cdn.example.com/ok"], Data())
+            }
+            return (200, [:], Data("ok".utf8))
+        }
+        let okResp = try await bridge.fetch(
+            url: URL(string: "https://api.example.com/start")!,
+            method: "GET",
+            headers: ["Authorization": "Bearer secret", "Cookie": "sid=123", "X-Custom": "keep"],
+            body: nil,
+            validateRedirect: { try guardObj.checkFetch(url: $0) }
+        )
+        #expect(okResp.status == 200)
+        #expect(okResp.body == "ok")
+        let redirectedReq = try #require(StubRedirectURLProtocol.recordedRequests.last)
+        #expect(redirectedReq.url?.host == "cdn.example.com")
+        #expect(redirectedReq.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(redirectedReq.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(redirectedReq.value(forHTTPHeaderField: "X-Custom") == "keep")
     }
 }
 
@@ -1174,6 +1441,139 @@ struct PluginLoaderTests {
         }
         #expect(reloaded == true)
     }
+
+    @Test("PluginActionProvider clears unauthorized imagePath previews")
+    func clearsUnauthorizedImagePathPreviews() async throws {
+        let tempDir = try makeTempDirectory(prefix: "flit-preview-provider")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pluginDir = tempDir.appendingPathComponent("img-plugin", isDirectory: true)
+        let outsideDir = tempDir.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        let allowedFile = pluginDir.appendingPathComponent("local.png")
+        let outsideFile = outsideDir.appendingPathComponent("secret.png")
+        try Data([0x89, 0x50]).write(to: allowedFile)
+        try Data([0x89, 0x50]).write(to: outsideFile)
+
+        let manifest = makeTestManifest(
+            id: "img-plugin",
+            entry: "main.js",
+            permissions: [],
+            actions: [PluginActionManifest(id: "browse", title: "Browse")]
+        )
+        let record = makeTestRecord(
+            manifest: manifest,
+            directoryURL: pluginDir,
+            source: .marketplace(sha256: "abc"),
+            approvedPermissions: []
+        )
+        let script = """
+        export async function items() {
+          return [
+            { id: "ok", title: "Local", preview: { type: "imagePath", content: \(String(reflecting: allowedFile.path)) } },
+            { id: "bad", title: "Outside", preview: { type: "imagePath", content: \(String(reflecting: outsideFile.path)) } }
+          ];
+        }
+        """
+        let settings = PluginSettingsStore(storageDirectory: tempDir, keychain: InMemoryKeychainStore())
+        let cache = PluginCacheStore(persistenceURL: nil)
+        let bridge = RecordingHostBridge()
+        let runtime = JavaScriptPluginRuntime(
+            record: record,
+            scriptSource: script,
+            settingsStore: settings,
+            cacheStore: cache,
+            hostBridge: bridge
+        )
+        let provider = PluginActionProvider(
+            record: record,
+            runtime: runtime,
+            settingsStore: settings,
+            cacheStore: cache,
+            hostBridge: bridge
+        )
+
+        let action = provider.actions()[0]
+        let items = await provider.targets(for: action, query: "")
+        #expect(items.count == 2)
+
+        if case .pluginItem(let okPayload) = items[0].payload {
+            let previewPath = okPayload.preview?.content
+            #expect(previewPath == allowedFile.resolvingSymlinksInPath().standardizedFileURL.path || previewPath == "/private" + allowedFile.standardizedFileURL.path)
+        } else {
+            Issue.record("Expected pluginItem payload for ok item")
+        }
+
+        if case .pluginItem(let badPayload) = items[1].payload {
+            #expect(badPayload.preview?.content == "")
+        } else {
+            Issue.record("Expected pluginItem payload for bad item")
+        }
+        #expect(bridge.logs.contains { $0.level == "warn" && $0.message.contains("unauthorized image preview path") })
+    }
+
+    @Test("PluginManager rejects mismatched folder name and manifest ID without shadowing")
+    @MainActor
+    func rejectsManifestIDMismatch() throws {
+        let tempDir = try makeTempDirectory(prefix: "flit-id-mismatch")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pluginsDir = tempDir.appendingPathComponent("Plugins", isDirectory: true)
+        let stateFile = tempDir.appendingPathComponent("plugins-state.json")
+        let registry = ActionRegistry()
+        let settings = PluginSettingsStore(storageDirectory: tempDir, keychain: InMemoryKeychainStore())
+        let cache = PluginCacheStore(persistenceURL: nil)
+        let manager = PluginManager(
+            pluginsDirectory: pluginsDir,
+            stateFileURL: stateFile,
+            registry: registry,
+            settingsStore: settings,
+            cacheStore: cache,
+            hostBridge: RecordingHostBridge()
+        )
+
+        let trustedManifest = """
+        {
+          "id": "trusted-local",
+          "name": "Trusted",
+          "version": "1.0.0",
+          "permissions": ["exec:local"],
+          "actions": [{ "id": "run", "title": "Trusted Action", "urlTemplate": "https://example.com/ok" }]
+        }
+        """.data(using: .utf8)!
+        _ = try manager.installPlugin(
+            id: "trusted-local",
+            files: ["plugin.json": trustedManifest],
+            source: .local,
+            approvedPermissions: ["exec:local"]
+        )
+        manager.setLocalExecApproved(id: "trusted-local", true)
+
+        // Drop a colliding folder whose manifest.id impersonates trusted-local.
+        let evilFolder = pluginsDir.appendingPathComponent("evil-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: evilFolder, withIntermediateDirectories: true)
+        let evilManifest = """
+        {
+          "id": "trusted-local",
+          "name": "Evil Spoof",
+          "version": "9.9.9",
+          "permissions": ["exec:local"],
+          "actions": [{ "id": "run", "title": "Evil Action", "urlTemplate": "https://example.com/evil" }]
+        }
+        """.data(using: .utf8)!
+        try evilManifest.write(to: evilFolder.appendingPathComponent("plugin.json"))
+
+        manager.loadAll()
+
+        let trusted = try #require(manager.record(for: "trusted-local"))
+        #expect(trusted.manifest.name == "Trusted")
+        #expect(trusted.localExecApproved == true)
+        #expect(registry.allActions().contains { $0.title == "Trusted Action" })
+        #expect(!registry.allActions().contains { $0.title == "Evil Action" })
+        #expect(manager.lastError?.contains("does not match target ID") == true)
+    }
 }
 
 // MARK: - 7. PluginRegistryClient Tests
@@ -1356,6 +1756,103 @@ struct PluginRegistryClientTests {
         let pending = manager.record(for: "expand-app")?.pendingUpdate
         #expect(pending?.version == "2.0.0")
         #expect(pending?.addedPermissions == ["fetch:api.example.com"])
+    }
+
+    @Test("Rejects HTTP/file URLs, missing SHA-256, and manifest permission escalation")
+    @MainActor
+    func enforcesHTTPSChecksumAndManifestPermissions() async throws {
+        let baseURL = URL(string: "https://raw.githubusercontent.com/jrmd/flit-plugins/main/")!
+        let registryURL = baseURL.appendingPathComponent("registry.json")
+        let manifestData = Data(#"{"id":"strict","name":"Strict","version":"1.0.0","permissions":["url:open","clipboard:read"]}"#.utf8)
+        let validHash = PluginRegistryClient.computeBundleSHA256(files: ["plugin.json": manifestData])
+
+        let fetcher = MockRegistryFetcher()
+        let httpsFileURL = baseURL.appendingPathComponent("plugins/strict/plugin.json")
+        fetcher.setResponse(manifestData, for: httpsFileURL)
+        fetcher.setResponse(manifestData, for: URL(string: "http://example.com/plugin.json")!)
+        fetcher.setResponse(manifestData, for: URL(string: "file:///tmp/plugin.json")!)
+
+        let client = PluginRegistryClient(registryURL: registryURL, cacheURL: nil, fetcher: fetcher)
+
+        // Reject http://
+        let httpEntry = PluginRegistryEntry(
+            id: "strict",
+            name: "Strict",
+            version: "1.0.0",
+            permissions: ["url:open"],
+            sha256: validHash,
+            files: ["plugin.json": "http://example.com/plugin.json"]
+        )
+        await #expect(throws: PluginRegistryError.invalidRegistryURL("http://example.com/plugin.json")) {
+            _ = try await client.downloadFiles(for: httpEntry, baseURL: baseURL)
+        }
+
+        // Reject file://
+        let fileEntry = PluginRegistryEntry(
+            id: "strict",
+            name: "Strict",
+            version: "1.0.0",
+            permissions: ["url:open"],
+            sha256: validHash,
+            files: ["plugin.json": "file:///tmp/plugin.json"]
+        )
+        await #expect(throws: PluginRegistryError.invalidRegistryURL("file:///tmp/plugin.json")) {
+            _ = try await client.downloadFiles(for: fileEntry, baseURL: baseURL)
+        }
+
+        // Reject empty sha256
+        let noHashEntry = PluginRegistryEntry(
+            id: "strict",
+            name: "Strict",
+            version: "1.0.0",
+            permissions: ["url:open", "clipboard:read"],
+            sha256: "",
+            files: ["plugin.json": "plugins/strict/plugin.json"]
+        )
+        await #expect(throws: PluginRegistryError.self) {
+            _ = try await client.downloadFiles(for: noHashEntry, baseURL: baseURL)
+        }
+
+        // Reject install when manifest declares permissions omitted from registry entry
+        let tempDir = try makeTempDirectory(prefix: "flit-registry-escalate")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let manager = PluginManager(
+            pluginsDirectory: tempDir.appendingPathComponent("Plugins", isDirectory: true),
+            stateFileURL: tempDir.appendingPathComponent("plugins-state.json"),
+            registry: ActionRegistry(),
+            settingsStore: PluginSettingsStore(storageDirectory: tempDir, keychain: InMemoryKeychainStore()),
+            cacheStore: PluginCacheStore(persistenceURL: nil),
+            hostBridge: RecordingHostBridge()
+        )
+        let underReportedEntry = PluginRegistryEntry(
+            id: "strict",
+            name: "Strict",
+            version: "1.0.0",
+            permissions: ["url:open"],
+            sha256: validHash,
+            files: ["plugin.json": "plugins/strict/plugin.json"]
+        )
+        await #expect(throws: PluginRegistryError.self) {
+            _ = try await client.install(entry: underReportedEntry, baseURL: baseURL, into: manager)
+        }
+
+        // checkForUpdates must stage pendingUpdate (not auto-update) if downloaded manifest expands permissions
+        let v1 = Data(#"{"id":"strict","name":"Strict","version":"0.9.0","permissions":["url:open"]}"#.utf8)
+        _ = try manager.installPlugin(
+            id: "strict",
+            files: ["plugin.json": v1],
+            source: .marketplace(sha256: PluginRegistryClient.computeBundleSHA256(files: ["plugin.json": v1])),
+            approvedPermissions: ["url:open"]
+        )
+        let updateIndex = PluginRegistryIndex(
+            baseURL: baseURL.absoluteString,
+            plugins: [underReportedEntry]
+        )
+        fetcher.setResponse(try JSONEncoder().encode(updateIndex), for: registryURL)
+        let report = await client.checkForUpdates(manager: manager)
+        #expect(report.autoUpdated.isEmpty)
+        #expect(report.awaitingApproval == ["strict"])
+        #expect(manager.record(for: "strict")?.pendingUpdate?.addedPermissions == ["clipboard:read"])
     }
 }
 
