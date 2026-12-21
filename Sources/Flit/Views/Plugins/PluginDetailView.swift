@@ -95,6 +95,16 @@ public struct PluginDetailView: View {
             x: 0,
             y: 6
         )
+        .environment(\.openURL, OpenURLAction { url in
+            onExecuteAction(
+                PluginSecondaryAction(
+                    id: "markdown-link:\(url.absoluteString)",
+                    title: url.host ?? url.absoluteString,
+                    kind: .openURL(url.absoluteString)
+                )
+            )
+            return .handled
+        })
     }
 
     // MARK: - Header
@@ -359,7 +369,12 @@ private struct PluginDetailMarkdownView: View {
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
-            return Text(attributed)
+            let sanitized = attributed.transformingAttributes(\.link) { attr in
+                if let url = attr.value, !PluginCapabilityGuard.isAllowedURLOpenURL(url) {
+                    attr.value = nil
+                }
+            }
+            return Text(sanitized)
         }
         return Text(raw)
     }

@@ -17,19 +17,22 @@ public struct PluginPreviewSplitView: View {
     public let hasSecondaryActions: Bool
     public let onSelectIndex: (Int) -> Void
     public let onToggleActions: (() -> Void)?
+    public let onOpenURL: ((URL) -> Void)?
 
     public init(
         items: [TargetItem],
         selectedIndex: Int,
         hasSecondaryActions: Bool,
         onSelectIndex: @escaping (Int) -> Void,
-        onToggleActions: (() -> Void)? = nil
+        onToggleActions: (() -> Void)? = nil,
+        onOpenURL: ((URL) -> Void)? = nil
     ) {
         self.items = items
         self.selectedIndex = selectedIndex
         self.hasSecondaryActions = hasSecondaryActions
         self.onSelectIndex = onSelectIndex
         self.onToggleActions = onToggleActions
+        self.onOpenURL = onOpenURL
     }
 
     private var clampedSelectedIndex: Int {
@@ -100,6 +103,13 @@ public struct PluginPreviewSplitView: View {
             x: 0,
             y: 6
         )
+        .environment(\.openURL, OpenURLAction { url in
+            if let onOpenURL {
+                onOpenURL(url)
+                return .handled
+            }
+            return .discarded
+        })
     }
 
     // MARK: - Left Pane
@@ -279,8 +289,14 @@ public struct PluginPreviewSplitView: View {
     }
 
     private func imagePreview(path: String, palette: FlitPalette) -> some View {
-        let expandedPath = (path as NSString).expandingTildeInPath
-        let nsImage = NSImage(contentsOfFile: expandedPath)
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nsImage: NSImage?
+        if trimmed.isEmpty {
+            nsImage = nil
+        } else {
+            let expandedPath = (trimmed as NSString).expandingTildeInPath
+            nsImage = NSImage(contentsOfFile: expandedPath)
+        }
 
         return VStack(spacing: 8) {
             ZStack {
@@ -682,7 +698,12 @@ private struct PluginPreviewMarkdownView: View {
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
-            return Text(attributed)
+            let sanitized = attributed.transformingAttributes(\.link) { attr in
+                if let url = attr.value, !PluginCapabilityGuard.isAllowedURLOpenURL(url) {
+                    attr.value = nil
+                }
+            }
+            return Text(sanitized)
         }
         return Text(raw)
     }

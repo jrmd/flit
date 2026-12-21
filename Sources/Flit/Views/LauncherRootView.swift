@@ -264,6 +264,14 @@ public struct LauncherRootView: View {
                     },
                     onToggleActions: {
                         viewModel.toggleSecondaryActions()
+                    },
+                    onOpenURL: { url in
+                        let secondary = PluginSecondaryAction(
+                            id: "preview-link:\(url.absoluteString)",
+                            title: url.host ?? url.absoluteString,
+                            kind: .openURL(url.absoluteString)
+                        )
+                        Task { await viewModel.executeSecondaryAction(secondary) }
                     }
                 )
             } else if let prototypeKind = viewModel.activePrototypeKind,
